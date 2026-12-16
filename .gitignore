@@ -1,0 +1,11 @@
+/target/
+__pycache__/
+node_modules/
+/fixtures/*/dist/
+/demo-oci/
+.DS_Store
+/.env
+/.env.*
+!/.env.example
+/private/
+/archive/*.zip

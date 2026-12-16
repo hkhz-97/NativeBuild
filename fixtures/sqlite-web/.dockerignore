@@ -1,0 +1,11 @@
+*
+!Dockerfile
+!package.json
+!package-lock.json
+!build.mjs
+!index.html
+!shelf.js
+!cover.svg
+!app.js
+!web.mjs
+!smoke.mjs

@@ -1,0 +1,13 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "allowJs": true,
+    "checkJs": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "types": []
+  },
+  "include": ["total.mjs", "leaf.mjs", "shared.mjs", "pricing/*.mjs", "routes.ts", ".nativebuild/route-check.ts"],
+  "exclude": ["**/*.test.mjs"]
+}

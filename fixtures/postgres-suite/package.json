@@ -1,0 +1,20 @@
+{
+  "name": "postgres-suite",
+  "private": true,
+  "nativebuild": {
+    "vitest": { "minimumTests": 7, "isolatedDomains": ["pricing"] },
+    "install": ["fast", "full", "integration"]
+  },
+  "scripts": {
+    "check": "node --check total.mjs",
+    "test": "node check.mjs",
+    "typecheck": "tsc --noEmit",
+    "full": "node full.mjs",
+    "integration": "node integration.mjs"
+  },
+  "devDependencies": {
+    "pg": "8.23.1",
+    "typescript": "5.9.3",
+    "vitest": "4.1.12"
+  }
+}

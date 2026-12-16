@@ -1,0 +1,4 @@
+{
+  "compilerOptions": { "allowJs": true, "checkJs": true, "skipLibCheck": true },
+  "files": ["app.js"]
+}

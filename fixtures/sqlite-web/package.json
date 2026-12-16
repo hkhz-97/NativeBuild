@@ -1,0 +1,12 @@
+{
+  "name": "sqlite-web",
+  "private": true,
+  "nativebuild": { "sqlite": "web.mjs", "install": ["build"] },
+  "devDependencies": { "esbuild": "0.28.2" },
+  "scripts": {
+    "build": "node build.mjs",
+    "check": "node --check app.js",
+    "test": "node check.mjs",
+    "typecheck": "tsc --noEmit"
+  }
+}

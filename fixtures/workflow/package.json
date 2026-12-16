@@ -1,0 +1,15 @@
+{
+  "name": "workflow",
+  "private": true,
+  "nativebuild": {
+    "workflow": {
+      "version": 1,
+      "entry": "workflow.mjs",
+      "tests": [
+        { "path": "notes.test.mjs", "title": "reads the saved note after restart" },
+        { "path": "photos.test.mjs", "title": "reads the saved photo after restart" }
+      ],
+      "output_sha256": "b0fb9be0a847782dfd339e5ccadc8c6f2c85036e36dfcc1d749944b1c128a5e6"
+    }
+  }
+}

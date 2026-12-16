@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Low Water · Weekend Reading</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: auto; padding: 5vw; max-width: 62rem; color: #142f39; background: #f7f3e8; font: 1.15rem/1.55 Georgia, serif }
+  header, small, button { font: 600 .8rem/1.5 system-ui, sans-serif }
+  header { display: flex; justify-content: space-between; border-bottom: 1px solid; padding-bottom: 1rem }
+  main { display: flex; flex-wrap: wrap; align-items: center; gap: 7vw; margin-block: 8vh }
+  img { width: min(45vw, 15rem); box-shadow: .2rem .3rem #cec3a7, .8rem 1rem 2rem #172e392b }
+  article { flex: 1 1 17rem }
+  small { letter-spacing: .12em; color: #9c4019 }
+  h1 { margin: .15em 0; font: 500 clamp(3rem, 7vw, 5rem)/1 Georgia, serif }
+  button { cursor: pointer; border: 0; border-radius: 2rem; padding: .8rem 1.4rem; background: #142f39; color: white }
+  blockquote { margin: 1rem 0; padding-left: 1rem; border-left: 3px solid #ff9859; font-style: italic }
+</style>
+<header><span>Weekend Reading</span><span>Issue 01</span></header>
+<main>
+  <img src="/cover.svg" alt="An orange sun over green waves" width="240">
+  <article>
+    <small>FICTION / MARA VALE</small>
+    <h1>Low Water</h1>
+    <p>Each spring, the tide reveals a road to the old lighthouse. This year, someone has left a bicycle at the far end.</p>
+    <button aria-controls="note" aria-expanded="false">Read a passage</button>
+    <blockquote id="note" hidden>The bell still worked. I rang it twice and waited for the sound to come back.</blockquote>
+  </article>
+</main>
+<script src="{{bundle}}" defer></script>
+</html>

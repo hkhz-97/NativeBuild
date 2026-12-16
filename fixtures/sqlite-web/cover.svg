@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 340">
+  <rect width="240" height="340" fill="#132f3d"/>
+  <g text-anchor="middle" fill="#fff3cd" font-family="Georgia,serif">
+    <text x="120" y="58" font-size="32">Low Water</text>
+    <text x="120" y="86" font-size="10" letter-spacing="3">MARA VALE</text>
+  </g>
+  <circle cx="120" cy="205" r="74" fill="#ff9859"/>
+  <path d="M0 192 Q60 161 120 192 T240 192 V340 H0" fill="#93b9b1"/>
+  <path d="M0 237 Q60 266 120 237 T240 237 V340 H0" fill="#35636a"/>
+  <path d="M0 284 Q60 255 120 284 T240 284 V340 H0" fill="#173844"/>
+  <path d="M9 0 V340" stroke="#000" opacity=".17" stroke-width="5"/>
+</svg>
