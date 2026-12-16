@@ -1,6 +1,51 @@
-# NativeBuild
+![NativeBuild](docs/assets/nativebuild.jpg)
 
-NativeBuild is an experimental Rust CLI for Apple Silicon. It watches source edits, runs approved Node checks and production builds in disposable project copies, and records the results in a local SQLite timeline. It packages static files locally and builds Linux images on an explicitly approved worker. Both paths produce a verified [OCI image layout](https://github.com/opencontainers/image-spec/blob/main/image-layout.md).
+# Build and test faster with agents.
+
+Your coding agents share one Mac. NativeBuild is an experimental Rust CLI that coordinates their local builds and tests on Apple silicon. Give your agents a shared queue, cap heavy jobs and let independent work start while another project waits. Optional adaptive scheduling can delay new jobs when CPU or memory is scarce.
+
+[Compare benchmarks](#benchmarks) · [Try it](#try-it) · [Set up the queue](#try-the-static-scheduler) · [Build a Linux image](#build-a-linux-image)
+
+## Benchmarks
+
+| Local workload | Baseline | NativeBuild | Median time saved |
+| --- | ---: | ---: | ---: |
+| [Two builds and a SQLite check](docs/measurement-template.md#concurrent-and-isolated-results) | Single lock · 653.98 ms | Three slots · 268.42 ms | **58.96%** |
+| [Four checks on Homebrew Node](docs/measurement-template.md#direct-node-and-repeated-workflows) | Four launches · 464.7 ms | One launch · 273.6 ms | **41.1%** |
+| [Four builds across two worktrees](docs/measurement-template.md#measured-queue-order) | FIFO · 790.0 ms | Fair queue · 556.9 ms | **29.5%** |
+
+These macOS fixtures measure different things. Three slots used 105.6 MiB more peak memory. Repeating checks used 20.4 MiB more. The fair queue used the same two slots and finished first in all 20 pairs with a blocked writer.
+
+[Local CI](docs/measurement-template.md#reference-workflow-comparison) took 122.8 ms with NativeBuild and 162.3 ms with Herdr CI. Direct Node without a queue took 114.3 ms. See [Vitest](docs/measurement-template.md#full-suite), [PostgreSQL](docs/measurement-template.md#disposable-database) and [CPU and memory under load](docs/measurement-template.md#measured-adaptive-admission).
+
+<details>
+<summary>Next.js builds · reuse versus recompilation</summary>
+
+A small standalone Next.js 16.5.1 app on an Apple M5, macOS 27.2.1 and Node 26.12.1. Each row uses a separate trial. The [comparison driver](tests/measure_app.py) alternated the order and checked the route map, public assets and standalone output. Medians include NativeBuild inspection and cleanup. The first pair is separate.
+
+| Operation | npm run build | NativeBuild | Peak RSS, npm / NativeBuild |
+| --- | ---: | ---: | ---: |
+| Restore unchanged output with `--reuse` versus recompiling | 1,301.6 ms | 486.5 ms | 556.6 / 17.1 MiB |
+| Compile on both routes | 1,189.8 ms | 2,666.5 ms | 578.4 / 513.0 MiB |
+
+Five warm pairs per trial. Reuse cut elapsed time by 62.6% on a cache hit. The first build with reuse enabled took 3,609.5 ms versus 1,859.8 ms for npm. npm won when both routes compiled. This small sample does not establish a general build speedup.
+
+| Warm process tree | CPU % low / median / peak | RSS MiB low / median / peak |
+| --- | ---: | ---: |
+| npm, reuse trial | 99.5 / 137.5 / 331.9 | 52.6 / 291.7 / 556.6 |
+| NativeBuild, reuse hits | 93.9 / 279.3 / 546.4 | 15.6 / 16.0 / 17.1 |
+| npm, compile trial | 102.6 / 134.8 / 317.7 | 59.6 / 326.0 / 578.4 |
+| NativeBuild, compile trial | 0.1 / 92.0 / 312.8 | 5.1 / 97.9 / 513.0 |
+
+Samples every 100 ms include inspection where applicable. One logical core is 100%. Short peaks can be missed and shared pages can be counted twice. The fixture used one static page, one public file and one Next.js build CPU. NativeBuild binary SHA-256 prefix `aa53d0c92288`.
+
+</details>
+
+## From code to ready to ship
+
+- **Build and test** supported Next.js apps, run selected or full Vitest suites and verify workflows in disposable copies. Stream JSON events back to your agents.
+- **Watch edits** across two projects, check affected tests and inspect recent runs in a local SQLite timeline.
+- **Build without Docker Desktop** on supported ARM64 paths. Package static files locally or run BuildKit inside an Apple Container Linux VM. Neither path requires CPU emulation. NativeBuild verifies the OCI image. Deployment stays with your existing pipeline.
 
 **Use trusted projects only.** A temporary copy keeps ordinary build output out of your checkout. Executed scripts and tests still have your user permissions and network access. The CLI has no sandbox. Review the [build context and worker](#build-a-linux-image) before approving an image build.
 
@@ -26,6 +71,9 @@ approval=$("$nb" inspect "$project" | python3 -c 'import json,sys; print(json.lo
 ```
 
 The approval digest ties the command to the project path, task name and included source files. It is reproducible and stays valid until those inputs change. Review changes before approving a new digest. Avoid automatically approving arbitrary repositories.
+
+<details>
+<summary>CLI guide · workflows, scheduling, tests and images</summary>
 
 ## Try a SQLite preview
 
@@ -463,6 +511,16 @@ nb=./target/release/nativebuild
 "$nb" explain fixtures/postgres-suite linux/arm64 --mode auto --target runtime
 ```
 
+For an ARM64 worker without Docker Desktop, run a Linux ARM64 BuildKit daemon in Apple Container and expose its Unix socket to your account. Install `buildctl` on your Mac. Set `BUILDKIT_SOCKET` to the absolute path of that socket and review the plan.
+
+```sh
+buildctl --addr "unix://${BUILDKIT_SOCKET}" debug workers
+"$nb" explain fixtures/sqlite-web linux/arm64 --mode auto --target runtime \
+  --worker buildkit --socket "$BUILDKIT_SOCKET"
+```
+
+Use the same worker and socket for the approved build. A local smoke test built and verified a two-stage ARM64 image with BuildKit 0.35.2 in Apple Container 1.7.1. The direct `--worker apple` path did not produce the requested OCI archive in that setup.
+
 The example below uses Docker Desktop with a running Linux ARM64 engine, Buildx and an OCI-capable default builder. Replace the socket path if yours differs. Review the printed file list, target, worker identity and flags. Copy the `approval` value only if you trust the entire build, including dependency downloads and Linux commands.
 
 ```sh
@@ -483,7 +541,7 @@ out=$(mktemp -d)
 - **Routing** defaults to `native-only`. In `auto` the local writer still handles supported static recipes. One approved worker handles the entire complex build. No fallback, push or deployment occurs. Use `--pull` and `--no-cache` on both commands when a reference build requires them.
 - **Approval** covers the project path, included names, modes and contents, platform, target, worker identity and build options. Review again after changes. A digest is reproducible and is not a signature. Keep the checkout, CLI tools and endpoint under your control.
 - **Inputs** follow ordered ignore rules. `Dockerfile.dockerignore` takes precedence over `.dockerignore`. Common credential, database, test-data and generated paths stay excluded even if a rule includes them. Filename filters cannot detect secrets in source or arbitrary files. The planner rejects links, special files, case collisions, custom syntax directives and unsupported patterns. Limits are 100,000 entries, 64 directory levels and 512 MiB of included files.
-- **Workers** use `--worker docker` for Docker Buildx or experimental `--worker buildkit` for buildctl with an explicit Unix socket. Use a separate worker per trust domain. Server caches can be shared by every client of that worker. Both clients use a disposable Docker configuration without your usual registry login. Experimental `--worker apple` requires Linux ARM64, uses Apple Container’s own store and may start a VM. Only the Docker ARM64 path has been tested on a live engine.
+- **Workers** use `--worker docker` for Docker Buildx or experimental `--worker buildkit` for buildctl with an explicit Unix socket. Use a separate worker per trust domain. Server caches can be shared by every client of that worker. Both clients use a disposable Docker configuration without your usual registry login. Experimental `--worker apple` requires Linux ARM64, uses Apple Container’s own store and may start a VM. The Docker ARM64 route has also been tested with the Linux fixtures.
 - **Verification** accepts a single-platform OCI directory or uncompressed OCI archive. It checks SHA-256 descriptors, platform, layer tar structure and uncompressed layer digests for raw or gzip layers. Unsupported media types, additional images, incomplete output and unexpected entries fail before publication. A successful export prints the manifest digest. Runtime checks are separate.
 
 ### Test the Linux fixtures
@@ -502,6 +560,8 @@ python3 tests/measure_images.py --socket "$socket" --runs 6
 The [smoke test](tests/phase_d.py) checks both `runtime` targets by manifest digest with networking disabled, a read-only root and writable temporary storage. SQLite checks the production assets, role permissions and a persisted write. PostgreSQL checks native rendering, fonts, a writable cache, a migration, database assertions and a versioned health endpoint. Both containers run as a non-root user and exit after the checks. The test also removes a required file from each image and rejects incorrect versions and architectures.
 
 See the [Linux image measurements](docs/measurement-template.md#linux-images) for comparison methods and remaining limits.
+
+</details>
 
 ## Documentation
 
