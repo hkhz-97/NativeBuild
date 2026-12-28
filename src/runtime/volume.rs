@@ -5,8 +5,8 @@ mod tree;
 
 use super::{apple, lifecycle, store::Store, Target};
 use crate::{workspace, R};
-pub(super) use mounts::Mounts;
 pub(crate) use mounts::StorageArgs;
+pub(super) use mounts::{legacy_volume_key, volume_key, Mounts};
 use nix::libc;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};

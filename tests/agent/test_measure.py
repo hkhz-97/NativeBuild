@@ -98,3 +98,22 @@ class RequestProbeTests(unittest.TestCase):
         self.assertEqual(result["paired_delta_ms"]["p95"], 10)
         self.assertEqual(result["connected"]["unsampled_commands"], 20)
         self.assertFalse(compare(baseline, calls([5] * 18 + [16] * 2))["passed"])
+
+    def test_session_limit_excludes_execution(self):
+        from measure_mcp import Call
+        from measure_sessions import compare
+
+        def calls(values):
+            rows = []
+            for wall, execution in values:
+                call = Call()
+                call.wall, call.execution = wall, execution
+                rows.append(call)
+            return rows
+
+        direct = calls([(105, 100)] * 20)
+        slower_task = compare(direct, calls([(515, 500)] * 20))
+        self.assertTrue(slower_task["passed"])
+        self.assertEqual(slower_task["paired_delta_ms"]["p95"], 410)
+        self.assertEqual(slower_task["paired_outside_delta_ms"]["p95"], 10)
+        self.assertFalse(compare(direct, calls([(105, 100)] * 18 + [(116, 100)] * 2))["passed"])

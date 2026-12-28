@@ -1,5 +1,6 @@
 """Check persistent services with a private Apple CLI simulator and real SQLite files."""
 from contextlib import closing
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -346,6 +347,28 @@ os.execv(sys.argv[1], sys.argv[1:])
         self.assertNotIn("stop", self.sim.events())
         self.instance.write_text(original)
         self.remove()
+
+    def test_service_from_an_earlier_release_keeps_its_volume(self):
+        self.create()
+        self.start(*self.volume_flags)
+        self.command("stop", *self.sim.target)
+        registry, = (self.sim.state / "services").glob("*.json")
+        text = registry.read_text()
+        current, = json.loads(text)["services"]["web"]["resources"]
+        legacy = hashlib.sha256(b"volume\0records").hexdigest()
+        self.assertNotEqual(current, legacy)
+        registry.write_text(text.replace(current, legacy))
+        self.assertIn("web", self.command("ps", self.project))
+        self.volume("backup", "records", code=1)
+
+        flags = ["plan", self.sim.image, "--runtime", "apple", "--project", self.project,
+                 "--service", "second", *self.volume_flags]
+        approval = json.loads(self.command(*flags))["approval"]
+        self.command("start", self.project, "second", "--image", self.sim.image, *self.volume_flags,
+                     "--approve", approval, code=1)
+        self.assertNotIn("second", self.command("ps", self.project))
+        registry.write_text(text)
+        self.command("rm", *self.sim.target, *self.approve)
 
     def test_link_inside_volume_blocks_snapshot_and_leaves_source_intact(self):
         self.create()

@@ -194,7 +194,7 @@ Only a final readiness check permits `retiring`. Recovery then verifies the comm
 
 ### NB-44 · Verify Linux CI and release parity
 
-**28 December 2026 · Workflow written, not run on hosted CI.** The [Linux workflow](../.github/workflows/linux-images.yml) runs the Rust tests on native ARM64 and AMD64 workers. It then builds both fixtures with Docker Buildx and with NativeBuild on standalone BuildKit. [`linux_images.py`](../tests/ci/linux_images.py) runs each image, checks that the smoke test detects a wrong architecture and writes a report. [`ci_parity.py`](../tools/ci_parity.py) compares the two reports and applies the rejection rules below. It reports the time difference but does not fail on it.
+**28 December 2026 · Passed on hosted CI.** The first run finished in 2 min 18 s on ARM64 and 3 min 30 s on AMD64. The [Linux workflow](../.github/workflows/linux-images.yml) runs the Rust tests on native ARM64 and AMD64 workers. It then builds both fixtures with Docker Buildx and with NativeBuild on standalone BuildKit. [`linux_images.py`](../tests/ci/linux_images.py) runs each image, checks that the smoke test detects a wrong architecture and writes a report. [`ci_parity.py`](../tools/ci_parity.py) compares the two reports and applies the rejection rules below. It reports the time difference but does not fail on it.
 
 A local ARM64 rehearsal in disposable Linux containers passed 437 Rust tests and reached parity on both fixtures. It used Podman inside a container, so its times say nothing about hosted speed. AMD64, signing, provenance, scans, promotion and the reference pipeline of a real project remain open.
 

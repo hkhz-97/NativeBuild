@@ -264,6 +264,17 @@ class ServiceSchedulerChecks(unittest.TestCase):
         second.command("stop", *second.target)
         self.assert_reservations(0)
 
+    def test_volume_names_are_separate_per_checkout(self):
+        first = self.service
+        second = self.fixture(first.state)
+        for service in (first, second):
+            service.prepare("--reserve", "volume:assets")
+            service.command(*service.start, "--no-wait")
+        self.assert_reservations(2)
+        for service in (first, second):
+            service.command("stop", *service.target)
+        self.assert_reservations(0)
+
     def test_reservations_require_review_and_valid_resource_names(self):
         service = self.service
         service.prepare("--reserve", "volume:assets")

@@ -8,7 +8,7 @@ use super::{
     apple::{self, Session},
     network::Network,
     store::{validate_name, Store},
-    volume::Mounts,
+    volume::{legacy_volume_key, volume_key, Mounts},
     Action, Execution, Options, Request, Target, PLATFORM,
 };
 use crate::{
@@ -126,7 +126,11 @@ pub(super) fn resources(
                         .bytes()
                         .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)) =>
             {
-                resource_key(kind, name)
+                if kind == "volume" {
+                    volume_key(&workspace::project_id(project)?, name)
+                } else {
+                    resource_key(kind, name)
+                }
             }
             _ => {
                 return Err("Expected --reserve port:N, database, volume:NAME or named:NAME".into())
@@ -770,6 +774,20 @@ fn boot(
     let mut service = if let Some(existing) = saved {
         existing
     } else {
+        if let Some(volume) = mounts.name() {
+            let legacy = legacy_volume_key(volume);
+            if let Some(other) = Service::all(store, project)?
+                .iter()
+                .find(|s| s.resources.contains(&legacy))
+            {
+                return Err(format!(
+                    "Service {} still reserves this volume the way an earlier release did. \
+                     Remove that service and start it from a new plan first",
+                    other.name
+                )
+                .into());
+            }
+        }
         let tag = format!("localhost/nativebuild:{}", apple::nonce()?);
         let input = source.as_ref().ok_or("Missing service layout")?;
         let index = image::runtime::stage(&input.layout, root.path(), &req.manifest, &tag)?;
@@ -902,12 +920,17 @@ fn boot(
 }
 
 pub(super) fn require_detached(store: &Store, project: &Path, name: &str) -> R<()> {
-    let key = resource_key("volume", name);
-    if Service::all(store, project)?
+    let keys = [
+        volume_key(store.project_id(), name),
+        legacy_volume_key(name),
+    ];
+    let mut used = Service::all(store, project)?
         .iter()
-        .any(|s| s.mounts.name() == Some(name) || s.resources.contains(&key))
-        || crate::core::queue::service::retained(store.project_id(), &key)?
-    {
+        .any(|s| s.mounts.name() == Some(name) || keys.iter().any(|k| s.resources.contains(k)));
+    for key in &keys {
+        used = used || crate::core::queue::service::retained(store.project_id(), key)?;
+    }
+    if used {
         return Err(
             "Remove all services using this volume before changing or backing up its data".into(),
         );

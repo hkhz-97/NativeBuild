@@ -136,7 +136,7 @@ The following are proposed pilot limits. Calibrate them in H1 before using them 
 | --- | --- |
 | `cli` | Fail if median direct `--help` or `inspect` time grows by more than the larger of 1 ms and 5% of its baseline. |
 | `request` | Compare equal work through an open connection and directly. Fail above 10 ms p95 added latency per request, or above 100 ms p95 for cold startup through the first tool list. |
-| `session` | Compare identical edit sequences against the direct session. Fail above 10 ms p95 added time to first useful output or final reply. After closing all work, fail above 0.5% of one core or 32 MiB extra RSS over 60 idle seconds with MCP connected. Require zero surviving helpers after disconnect. |
+| `session` | Compare identical edit sequences against the direct session. Fail above 10 ms p95 added time to the final reply, not counting the task's own execution. After closing all work, fail above 0.5% of one core or 32 MiB extra RSS over 60 idle seconds with MCP connected. Require zero surviving helpers after disconnect. |
 | `workflow` | Fail above 2% median extra elapsed time for complete builds, verification, or long runtime, stack, and storage operations. Match the VM state, input sizes, and readiness checks. For short calls use `request`. Keep the [scheduler limits](intelligent-task-scheduler.md#9-performance-qualification) separate. |
 | `context` | Compare the same client and prompt with integration disabled and enabled. Fail above 2,000 extra tokens before tool use or 1,000 tokens for a routine result. Measure with the client's tokenizer and record the version. |
 
@@ -256,7 +256,7 @@ The release server supports the 2025-11-25 MCP lifecycle over stdio. The SDK and
 - [x] Bind the ordered list of repeated `--file` paths to the isolated session. A changed selection requires a new session. Count selected results only toward `checks.fast`. Reject `--file` without `--isolated` and reject approvals from another session or mode.
 - [x] **Unit.** Cover failed tests followed by repair, approval replay, configuration drift, concurrent callers, and missing terminal events. A clean session shutdown cannot turn a failed request into a pass.
 - [x] **Live.** Run `tests/check_test_session.py`, `tests/check_isolated_session.py`, `tests/check_preflight_session.py`, `tests/check_verify_session.py`, and `tests/check_vitest_prime.py`. Replay an edit, failure, and repair through MCP for each mode. Verify fresh reports, production output after successful verification, and cleanup of private copies and children.
-- [ ] **Performance.** Run `session` for 24 edits per mode. Report first assertion or compiler error, final response, and teardown independently. Only `test` met the 10 ms p95 limit. The direct CLI compared with itself missed it too. Decide on a limit that can separate overhead from normal variation. The first assertion or compiler error is not exposed over MCP.
+- [ ] **Performance.** Run `session` for 24 edits per mode. Report first assertion or compiler error, final response, and teardown independently. With [task execution excluded](benchmarks.md#session-limit-without-task-execution), ten modes met the 10 ms p95 limit. `test isolated` missed it, and so did the direct CLI compared with itself. The first assertion or compiler error is not exposed over MCP.
 
 ### NB-55 · Follow edits without duplicate jobs
 
@@ -441,7 +441,7 @@ Include three extra prompts in `tests/agent/prompts.json` to check boundaries be
 
 ### NB-62 · Qualify a release candidate
 
-**28 December 2026 · Local gate only.** `python3 -B tests/agent/qualify.py` runs every agent test and reports mapped, exercised, passed, blocked and missing routes. It also checks each row of the recovery matrix and names its evidence as `native` or `simulated`. A skipped test counts as blocked and fails the gate. `tests/agent/check.sh` uses it, so the existing CI job does too. **No release is qualified.** The report lists the live evidence that is still missing, and `--release` fails until that list is empty.
+**28 December 2026 · Local gate only.** `python3 -B tests/agent/qualify.py` runs every agent test and reports mapped, exercised, passed, blocked and missing routes. It also checks each row of the recovery matrix and names its evidence as `native` or `simulated`. A skipped test counts as blocked and fails the gate. `tests/agent/check.sh` uses it. Run that script on an Apple silicon Mac before each merge, with `BASE_REVISION` set to the current `main`. The hosted macOS job starts only on request, because GitHub had no ARM64 Mac available for its first run. The Linux image job still runs on every pull request. **No release is qualified.** The report lists the live evidence that is still missing, and `--release` fails until that list is empty.
 
 - [x] After NB-61, remove the temporary coverage backlog. Require a route and evidence for every supported workload command, subcommand, positional argument, flag, task variant, and session action. Report mapped, exercised, passed, blocked, and missing counts separately. A skipped case cannot pass.
 - [x] **Unit.** Run NB-50 against the release binary, negotiated MCP tools, and packaged skills. Fail CI on any unclassified addition, stale mapping, unsupported combination accepted by a tool, or missing test. Recheck the negative controls.

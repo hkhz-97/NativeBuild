@@ -1,12 +1,29 @@
 ![NativeBuild](docs/assets/nativebuild.jpg)
 
-# Build and test faster with agents.
+# A Docker alternative for coding agents on Apple silicon.
 
-Your coding agents share one Mac. NativeBuild is an experimental Rust CLI that coordinates their local builds and tests on Apple silicon. Give your agents a shared queue, cap heavy jobs and let independent work start while another project waits. Optional adaptive scheduling can delay new jobs when CPU or memory is scarce.
+Coding agents run the same checks all day, often several at once on one Mac. NativeBuild runs those checks straight on macOS, without starting a container for each one. When you do need Linux, it builds and runs ARM64 images through Apple Container, so Docker Desktop can stay closed.
 
-[Compare benchmarks](#benchmarks) · [Fast checks](#fast-development-checks) · [Try it](#try-it) · [Set up the queue](#try-the-static-scheduler) · [Build a Linux image](#build-a-linux-image)
+Agents connect over MCP. They can inspect, build, test and manage services, but you approve every run and every change. NativeBuild is an experimental Rust CLI for macOS on Apple silicon.
+
+[Compare with Docker](#benchmarks) · [Try it](#try-it) · [Connect your agent](#install-for-a-coding-client) · [Run a Linux image](#run-a-verified-image-on-apple-silicon) · [Start a Compose stack](#start-and-stop-a-local-stack)
 
 ## Benchmarks
+
+NativeBuild finished first in every paired run in this table. All of them ran on one Apple M5 with 16 GiB of memory, Docker Engine 29.9.2 and other work in progress.
+
+| Same work on both sides | Docker | NativeBuild | Less time | NativeBuild first |
+| --- | ---: | ---: | ---: | ---: |
+| [One Node check after an edit](docs/benchmarks.md#node-checks-on-macos-and-in-docker) | 239.8 ms | **109.5 ms** | 54% | 24 of 24 |
+| [Four agents checking at once](docs/benchmarks.md#node-checks-on-macos-and-in-docker) | 628.5 ms | **173.3 ms** | 72% | 24 of 24 |
+| [Disposable PostgreSQL 18 workflow](docs/benchmarks.md#postgresql-on-macos-and-in-docker) | 6.82 s | **3.28 s** | 52% | 4 of 4 |
+
+Times are medians. Docker starts a new container for each check and removes it afterward. NativeBuild's time includes the review and a private copy of the project. The database workflow creates a cluster, migrates it, restarts it, tests four copies and cleans up.
+
+**Where Docker wins.** `docker exec` in a container that is already running took 55.5 ms for one check and 112.5 ms for four, which beats NativeBuild. Once the database connections were open, Docker also ran the SQL tests faster in three of four runs. NativeBuild saves the time spent creating, starting and removing containers. It doesn't make your code run faster.
+
+<details>
+<summary>Compared with npm, direct Node and other schedules</summary>
 
 [How does NativeBuild compare with npm and direct Node?](docs/benchmarks.md#nativebuild-versus-npm-and-direct-node) On the bundled Next.js app, NativeBuild finished full verification ahead of npm on five of six edits and ahead of direct Node on two. A retained test session beat fresh launches on all six edits. When Vitest also stayed warm, each runner won three.
 
@@ -57,72 +74,24 @@ In a [two-CPU trial with 12 TypeScript edits](docs/benchmarks.md#production-buil
 
 </details>
 
-## From code to ready to ship
+</details>
 
-- **Build and test** supported Next.js apps, run selected or full Vitest suites and verify workflows in disposable copies. Stream JSON events back to your agents.
-- **Watch edits** across two projects, check affected tests and inspect recent runs in a local SQLite timeline.
-- **Build without Docker Desktop** on supported ARM64 paths. Package static files locally or run BuildKit inside an Apple Container Linux VM. Neither path requires CPU emulation. NativeBuild verifies the OCI image. Deployment stays with your existing pipeline.
+## What it replaces
 
-See the [benchmark history](docs/benchmarks.md) for timings, CPU and memory use, comparisons with direct Node and the remaining performance gaps.
+| With Docker | With NativeBuild |
+| --- | --- |
+| `docker run` for a test | [An approved task](#try-it) in a private copy on macOS |
+| `docker build` | [A verified ARM64 image](#build-a-linux-image) built by Apple Container, BuildKit or Docker |
+| `docker run` for a Linux image | [One Apple Container VM per container](#run-a-verified-image-on-apple-silicon) |
+| `docker compose up` | [A reviewed local stack](#start-and-stop-a-local-stack) with health checks, private DNS and [one-service replacement](#replace-one-stack-service) |
+| Named volumes | [Volumes with verified backup and restore](#keep-service-data-across-restarts) |
+| `docker push` and `docker pull` | [Approved registry transfers](#transfer-an-image) |
+
+It adds what several agents on one Mac need. They share a [queue](#try-the-static-scheduler) that caps heavy jobs and lets independent work start while another project waits. Repeated checks can keep [Vitest](#keep-vitest-warm-between-edits) and [TypeScript](#keep-typescript-warm-during-preflight) loaded between edits.
+
+**What it doesn't replace yet.** NativeBuild runs on Apple silicon only and starts ARM64 images only. The Compose support covers a [subset of the format](#preview-a-compose-stack-offline). It has not been tested on a clean Mac with Docker removed. See [the remaining work](docs/containerization.md).
 
 **Use trusted projects only.** A temporary copy keeps ordinary build output out of your checkout. Executed scripts and tests still have your user permissions and network access. The CLI has no sandbox. Review the [build context and worker](#build-a-linux-image) before approving an image build.
-
-## Fast development checks
-
-For everyday edits, run the bundled workflow on your Mac. It exercises two SQLite databases, service restarts, two workers, a rejected approval, a failing assertion and a successful recovery. It uses private temporary directories and needs no Docker, npm install or client checkout.
-
-```sh
-python3 -B tools/quick_check.py
-python3 -B tools/quick_check.py --compare
-```
-
-The first command incrementally builds the local debug CLI with Cargo offline. On a new checkout, run `cargo fetch --locked` once first. The comparison adds direct Node and offline npm on the same inputs and reports elapsed time, CPU and RSS.
-
-On an Apple M5, a [ready debug check](docs/benchmarks.md#fast-development-checks) took **1.36 s**, or **3.07 s** with comparison. A Rust edit that needed recompilation took **5.99 s**. These are individual developer checks with local dependencies.
-
-For a [focused Vitest check](docs/measurement-template.md#focused-vitest-check), run `python3 -B tools/quick_check.py --app --tests --in-place`. It checks failure, skipped tests, todo and recovery on a disposable copy without building Next.js. The [measured check](docs/benchmarks.md#vitest-without-a-production-build) took **2.62 s** including setup and cleanup, or **7.02 s** with `--compare` for npm and direct Node. Omit `--in-place` to exercise the default isolated mode.
-
-Add [`--repeat-failure`](docs/measurement-template.md#time-the-first-failed-assertion) to the in-place check to see when the first assertion becomes visible on a second failing edit. The table shows the test title, assertion message, Vitest summary and command exit separately. Use [`--repeat-failure 6 --compare`](docs/measurement-template.md#compare-repeated-failing-edits) to run six more edits in one setup. Each runner takes every position twice. The summary shows median times, paired differences and sampled CPU and memory.
-
-To [measure the time around Vitest](docs/measurement-template.md#separate-vitest-startup-and-exit-costs), set `NATIVEBUILD_MEASURE_SCHEDULER=1` for an in-place test check. The report separates CLI preparation, Vitest execution and final processing, including on expected test failures.
-
-To check repeated launches with [Node bytecode caching](docs/benchmarks.md#vitest-with-a-node-compile-cache), use the command below. It took **7.23 s** including setup and cleanup. Each runner starts with an empty cache on a separate copy and keeps it across the three scenarios.
-
-```sh
-python3 -B tools/quick_check.py --app --tests --in-place --compile-cache --compare
-```
-
-Add `--inline` to the Vitest command above to exercise [review and approval in one process](docs/measurement-template.md#measure-inline-test-review). The disposable check took **2.59 s** for NativeBuild alone and **6.77 s** with `--compare`. It approves only the bundled fixture.
-
-To compare [isolated Vitest threads](docs/measurement-template.md#compare-isolated-vitest-threads), run the command below. It gives NativeBuild, direct Node and npm identical worker settings and separate caches.
-
-```sh
-python3 -B tools/quick_check.py --app --tests --in-place --compile-cache --threads --inline --compare
-```
-
-Add [`--expanded --workers 4`](docs/measurement-template.md#compare-vitest-worker-limits) to run 246 tests across 12 files. The extra files exist only in the temporary copies. The default stays at six tests and two workers.
-
-For a [suite with shared imports](docs/measurement-template.md#measure-vitest-with-shared-imports), use `--module-graph --workers 4`. It keeps all 246 tests and adds 42 source modules to the temporary copies. Set `NATIVEBUILD_MEASURE_SCHEDULER=1` to see how long NativeBuild spends checking the checkout, running Vitest and reading the report.
-
-For TypeScript changes, run `python3 -B tools/quick_check.py --app --types`. It checks generated types, catches a deliberate type error and verifies recovery with the last successful compiler state. The [focused check](docs/measurement-template.md#focused-typescript-check) took **7.08 s** including setup and cleanup. Add `--compare` to check the same error and exit code against direct Node and npm (**19.72 s** on this fixture).
-
-For Next.js work, add `--app` to verify a small production build and serve the edited output. It took **15.88 s** with dependencies ready and **22.23 s** with the first offline installation. Use `--app --compare` for paired builds against npm. Add `--reuse-compiler` to require a verified SWC restore on the edit.
-
-For a three-way check of lint, types, tests and production output, run `python3 -B tools/quick_check.py --app --compare --in-place`. Each runner gets a separate temporary checkout. The six builds and six live HTTP checks took **44.70 s** in total.
-
-For source approval or export changes, [time checkout rechecks](docs/measurement-template.md#time-checkout-rechecks-without-nextjs) or [test publication](docs/measurement-template.md#time-trusted-export-checks-without-nextjs) without installing Node or building a Next.js app.
-
-For a known regression in an existing project, [select individual Vitest files](docs/measurement-template.md#check-one-existing-test-file) with `nativebuild test --file`. On a large project, [nine assertions](docs/benchmarks.md#selected-vitest-files) took **4.75 s** including inspection and cleanup. Direct Node and npm were faster on that narrow selection.
-
-To [compare a single file](docs/measurement-template.md#compare-one-vitest-file) on disposable copies, run `python3 -B tools/quick_check.py --app --tests --single-file --in-place --compile-cache --threads --inline --compare --repeat-failure 6`. On this small fixture, [repeated edits](docs/benchmarks.md#selected-vitest-files-in-a-trusted-checkout) took **353 ms** at the median with inline approval and **1,875 ms** in an isolated copy. With matching caches and threads, direct Node remained faster.
-
-To [compare one file, two files and the full suite](docs/measurement-template.md#compare-selection-on-the-same-suite), keep all 12 test files on disk and change the selection. The full cached thread task with a plain `vitest run` script on Vitest 4.1.12 now prints a [first failure preview](docs/benchmarks.md#vitest-file-selection-and-first-failure-feedback) to stderr. The preview may include application data. Review the new command and approve it again. Wait for the final exit status and report.
-
-After the [one-time macOS setup](docs/measurement-template.md#compare-approved-vitest-sessions), [measure first failure and full rerun time](docs/measurement-template.md#compare-larger-vitest-suites) with `python3 -B tests/measure_test_session.py --rerun --suite-files 48 --timings --edits 6 --idle 6`. The [suite size comparison](docs/benchmarks.md#vitest-session-heap-settings-on-larger-suites) covers 246, 534 and 1,110 tests on disposable copies.
-
-To test [directory depth](docs/measurement-template.md#compare-directory-depth-at-fixed-path-length), use `--input-depth 1` and `--input-depth 8` with nested Vitest session inputs. Both layouts add 16 bytes to each generated path. The [benchmark history](docs/benchmarks.md#directory-depth-and-vitest-fixture-checks) separates the time spent checking the disposable checkout from the time each test request takes.
-
-See [setup and timing boundaries](docs/measurement-template.md#fast-development-checks) and [measured feedback times](docs/benchmarks.md#fast-development-checks). Keep full project checks for release decisions.
 
 ## Try it
 
@@ -194,7 +163,7 @@ Use a distinct `request_key` for each intended run. Retry the same request with 
 
 `nativebuild_bench` repeats one syntax or type check after a host decision that shows the repetition count. A batch that stops early returns `incomplete` and no timings. `nativebuild_compose` [previews a stack offline](#preview-a-compose-stack-offline). It returns the start order, blockers and required approvals. Name `services` to include their settings. A preview starts nothing and grants no permission.
 
-`nativebuild_image` covers local images. Its `inventory`, `explain` and `verify` actions only read. `build` needs a host decision that shows the files, worker, socket and new output directory. Nothing is pushed. To verify a finished image, start the server with its parent directory as an extra `--root`. Apple Container passed a [live trial over MCP](docs/benchmarks.md#apple-container-builds-over-mcp). Docker and BuildKit have not been qualified over MCP.
+`nativebuild_image` covers local images. Its `inventory`, `explain` and `verify` actions only read. `build` needs a host decision that shows the files, worker, socket and new output directory. Nothing is pushed. To verify a finished image, start the server with its parent directory as an extra `--root`. Apple Container, Docker Engine and standalone BuildKit all passed live trials over MCP.
 
 `nativebuild_container` manages one-shot guests, checkout services and named volumes. `nativebuild_stack` starts, replaces and tears down a [local stack](#start-and-stop-a-local-stack). The `recover` action of `nativebuild_compose` finishes an interrupted replacement. Reads need no decision. Every change needs its own host decision and is refused if the plan has changed since the review. Services keep running after the client disconnects. Guest output is redacted, shortened and marked as untrusted. Deleting a volume always needs a separate request. Interactive guest commands stay in the CLI. These tools passed simulated tests and one [live check with Apple Container](docs/benchmarks.md#live-containers-volumes-and-stacks-over-mcp) over MCP.
 
@@ -215,7 +184,7 @@ Use `claude-code`, `codex`, `cursor` or `opencode`. `upgrade` replaces the insta
 | Claude Code 2.1.358 | One plugin in `~/.claude/skills/nativebuild` | None | Install, discovery, connection, removal |
 | Codex 0.180.0 | `~/.codex/skills/nativebuild` | One block in `config.toml` | Install, skill and server listing, removal |
 | Cursor | One plugin in `~/.cursor/plugins/local/nativebuild` | None | No |
-| OpenCode | `~/.config/opencode/skills/nativebuild` | One member in `opencode.json` | No |
+| OpenCode 1.19.6 | `~/.config/opencode/skills/nativebuild` | One member in `opencode.json` | Install, skill and server listing, removal |
 
 `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are honored. Restart the client after a change. Remove remembered tool approvals for this server before uninstalling from Codex.
 
@@ -965,6 +934,63 @@ Snapshots exclude `node_modules`, generated output and common secret and databas
 
 For a `tsc --noEmit` task, add `--incremental` to `run` to reuse compiler state. Each invocation gets its own writable copy. A successful compiler exit updates the local cache in `~/.nativebuild/incremental/`. A failed type check leaves the last successful copy intact. The compiler still checks source edits. Benchmarks use fresh workspaces without this cache.
 
+## Fast development checks
+
+For everyday edits, run the bundled workflow on your Mac. It exercises two SQLite databases, service restarts, two workers, a rejected approval, a failing assertion and a successful recovery. It uses private temporary directories and needs no Docker, npm install or client checkout.
+
+```sh
+python3 -B tools/quick_check.py
+python3 -B tools/quick_check.py --compare
+```
+
+The first command incrementally builds the local debug CLI with Cargo offline. On a new checkout, run `cargo fetch --locked` once first. The comparison adds direct Node and offline npm on the same inputs and reports elapsed time, CPU and RSS.
+
+On an Apple M5, a [ready debug check](docs/benchmarks.md#fast-development-checks) took **1.36 s**, or **3.07 s** with comparison. A Rust edit that needed recompilation took **5.99 s**. These are individual developer checks with local dependencies.
+
+For a [focused Vitest check](docs/measurement-template.md#focused-vitest-check), run `python3 -B tools/quick_check.py --app --tests --in-place`. It checks failure, skipped tests, todo and recovery on a disposable copy without building Next.js. The [measured check](docs/benchmarks.md#vitest-without-a-production-build) took **2.62 s** including setup and cleanup, or **7.02 s** with `--compare` for npm and direct Node. Omit `--in-place` to exercise the default isolated mode.
+
+Add [`--repeat-failure`](docs/measurement-template.md#time-the-first-failed-assertion) to the in-place check to see when the first assertion becomes visible on a second failing edit. The table shows the test title, assertion message, Vitest summary and command exit separately. Use [`--repeat-failure 6 --compare`](docs/measurement-template.md#compare-repeated-failing-edits) to run six more edits in one setup. Each runner takes every position twice. The summary shows median times, paired differences and sampled CPU and memory.
+
+To [measure the time around Vitest](docs/measurement-template.md#separate-vitest-startup-and-exit-costs), set `NATIVEBUILD_MEASURE_SCHEDULER=1` for an in-place test check. The report separates CLI preparation, Vitest execution and final processing, including on expected test failures.
+
+To check repeated launches with [Node bytecode caching](docs/benchmarks.md#vitest-with-a-node-compile-cache), use the command below. It took **7.23 s** including setup and cleanup. Each runner starts with an empty cache on a separate copy and keeps it across the three scenarios.
+
+```sh
+python3 -B tools/quick_check.py --app --tests --in-place --compile-cache --compare
+```
+
+Add `--inline` to the Vitest command above to exercise [review and approval in one process](docs/measurement-template.md#measure-inline-test-review). The disposable check took **2.59 s** for NativeBuild alone and **6.77 s** with `--compare`. It approves only the bundled fixture.
+
+To compare [isolated Vitest threads](docs/measurement-template.md#compare-isolated-vitest-threads), run the command below. It gives NativeBuild, direct Node and npm identical worker settings and separate caches.
+
+```sh
+python3 -B tools/quick_check.py --app --tests --in-place --compile-cache --threads --inline --compare
+```
+
+Add [`--expanded --workers 4`](docs/measurement-template.md#compare-vitest-worker-limits) to run 246 tests across 12 files. The extra files exist only in the temporary copies. The default stays at six tests and two workers.
+
+For a [suite with shared imports](docs/measurement-template.md#measure-vitest-with-shared-imports), use `--module-graph --workers 4`. It keeps all 246 tests and adds 42 source modules to the temporary copies. Set `NATIVEBUILD_MEASURE_SCHEDULER=1` to see how long NativeBuild spends checking the checkout, running Vitest and reading the report.
+
+For TypeScript changes, run `python3 -B tools/quick_check.py --app --types`. It checks generated types, catches a deliberate type error and verifies recovery with the last successful compiler state. The [focused check](docs/measurement-template.md#focused-typescript-check) took **7.08 s** including setup and cleanup. Add `--compare` to check the same error and exit code against direct Node and npm (**19.72 s** on this fixture).
+
+For Next.js work, add `--app` to verify a small production build and serve the edited output. It took **15.88 s** with dependencies ready and **22.23 s** with the first offline installation. Use `--app --compare` for paired builds against npm. Add `--reuse-compiler` to require a verified SWC restore on the edit.
+
+For a three-way check of lint, types, tests and production output, run `python3 -B tools/quick_check.py --app --compare --in-place`. Each runner gets a separate temporary checkout. The six builds and six live HTTP checks took **44.70 s** in total.
+
+For source approval or export changes, [time checkout rechecks](docs/measurement-template.md#time-checkout-rechecks-without-nextjs) or [test publication](docs/measurement-template.md#time-trusted-export-checks-without-nextjs) without installing Node or building a Next.js app.
+
+For a known regression in an existing project, [select individual Vitest files](docs/measurement-template.md#check-one-existing-test-file) with `nativebuild test --file`. On a large project, [nine assertions](docs/benchmarks.md#selected-vitest-files) took **4.75 s** including inspection and cleanup. Direct Node and npm were faster on that narrow selection.
+
+To [compare a single file](docs/measurement-template.md#compare-one-vitest-file) on disposable copies, run `python3 -B tools/quick_check.py --app --tests --single-file --in-place --compile-cache --threads --inline --compare --repeat-failure 6`. On this small fixture, [repeated edits](docs/benchmarks.md#selected-vitest-files-in-a-trusted-checkout) took **353 ms** at the median with inline approval and **1,875 ms** in an isolated copy. With matching caches and threads, direct Node remained faster.
+
+To [compare one file, two files and the full suite](docs/measurement-template.md#compare-selection-on-the-same-suite), keep all 12 test files on disk and change the selection. The full cached thread task with a plain `vitest run` script on Vitest 4.1.12 now prints a [first failure preview](docs/benchmarks.md#vitest-file-selection-and-first-failure-feedback) to stderr. The preview may include application data. Review the new command and approve it again. Wait for the final exit status and report.
+
+After the [one-time macOS setup](docs/measurement-template.md#compare-approved-vitest-sessions), [measure first failure and full rerun time](docs/measurement-template.md#compare-larger-vitest-suites) with `python3 -B tests/measure_test_session.py --rerun --suite-files 48 --timings --edits 6 --idle 6`. The [suite size comparison](docs/benchmarks.md#vitest-session-heap-settings-on-larger-suites) covers 246, 534 and 1,110 tests on disposable copies.
+
+To test [directory depth](docs/measurement-template.md#compare-directory-depth-at-fixed-path-length), use `--input-depth 1` and `--input-depth 8` with nested Vitest session inputs. Both layouts add 16 bytes to each generated path. The [benchmark history](docs/benchmarks.md#directory-depth-and-vitest-fixture-checks) separates the time spent checking the disposable checkout from the time each test request takes.
+
+See [setup and timing boundaries](docs/measurement-template.md#fast-development-checks) and [measured feedback times](docs/benchmarks.md#fast-development-checks). Keep full project checks for release decisions.
+
 ## Try static packaging
 
 The example creates a data image containing `/index.html` without a web server. Packaging requires no Docker daemon or Linux VM.
@@ -1279,7 +1305,7 @@ Add the same `--reserve` flags to the service plan and first start when another 
 | --- | --- |
 | `--reserve database` | NativeBuild jobs that need this checkout's database |
 | `--reserve port:8080` | Other reservations for that host port |
-| `--reserve volume:assets` | Other services reserving that volume name |
+| `--reserve volume:assets` | Other services in the same checkout reserving that volume name |
 | `--reserve named:catalog` | Services or tasks with the matching `exclusive` name |
 
 Use `--no-wait`, `--queue-timeout` or `--priority` on start and restart. Stop remains available when the queue is paused. If a VM exits outside NativeBuild, run `container ps "$project"` to reconcile its reservation. An unknown state keeps the last confirmed claim. See [service scheduling](docs/intelligent-task-scheduler.md#service-reservations) for compatibility limits and [the offline measurements](docs/benchmarks.md#service-scheduling-overhead) for current evidence.
@@ -1375,3 +1401,7 @@ See the [Linux image measurements](docs/measurement-template.md#linux-images) fo
 - [Containerization and Docker retirement](docs/containerization.md) covers the runtime, offline Compose preview, planned registry transfers and migration checks before desktop work.
 - [Design notes](docs/design.md) explain the CLI, local checks and Linux workers.
 - [Upstream research](docs/upstream.md) links to the source files, compatibility cases and tools behind the plan.
+
+## License
+
+NativeBuild is available under the [Apache License 2.0](LICENSE). Copyright 2026 hkhz-97.

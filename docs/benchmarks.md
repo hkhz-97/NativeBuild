@@ -1006,6 +1006,61 @@ NativeBuild’s paired median change on edited rounds was -813.6 ms against npm 
 
 ## Development experiments
 
+### Session limit without task execution
+
+**28 December 2026.** The 10 ms p95 limit now covers only the time that a session adds outside the task. With that limit, **10 of 12** session and watch modes passed over MCP with release `015469718b10`. The `test isolated` and `watch` modes missed it. Two direct CLI sessions compared with each other missed it in the same two modes, so those misses are inconclusive. Each mode ran 24 edits on the public fixtures, with the [same procedure](../tests/agent/measure_sessions.py) of alternating sides.
+
+Values are paired differences in milliseconds. The control compares two direct sessions. Total wall time is reported and not judged.
+
+| Mode | MCP median | MCP p95 | Control median | Control p95 | Total wall median | Total wall p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `preflight` | +0.53 | +1.65 | -0.27 | +2.18 | +16.83 | +357.22 |
+| `test` | +0.51 | +2.36 | +0.10 | +4.02 | +0.78 | +10.07 |
+| `test isolated` | +0.87 | +39.83 | -0.63 | +47.45 | +16.18 | +266.17 |
+| `test isolated file` | +0.33 | +6.25 | -0.64 | +3.48 | -4.45 | +175.22 |
+| `verify threads native_imports` | +0.46 | +2.06 | -0.99 | +2.40 | +0.70 | +145.92 |
+| `verify share_typescript threads native_imports prime_vitest` | +0.90 | +1.65 | -0.44 | +3.78 | +14.75 | +114.97 |
+| `verify share_typescript` | +0.71 | +2.34 | -0.65 | +1.74 | +6.87 | +367.73 |
+| `verify share_typescript threads native_imports` | +0.55 | +2.61 | -0.48 | +1.39 | -7.01 | +90.56 |
+| `verify share_typescript threads` | +0.35 | +1.36 | +0.39 | +2.56 | +8.53 | +86.32 |
+| `verify` | +1.00 | +1.87 | -0.28 | +0.59 | +15.14 | +292.10 |
+| `verify threads` | +0.69 | +1.59 | +0.10 | +1.31 | -1.51 | +155.76 |
+| `watch` | -10.32 | +55.40 | -13.92 | +106.06 | -24.10 | +65.40 |
+
+In `test isolated` the preparation of a private copy sometimes took about 400 ms on either side. A watch polls the source every 150 ms, so its delay depends on when the edit falls. After the sessions closed, the MCP connection used 0.0% of one core and at most 14.1 MiB over 60 seconds. The first assertion is not visible over MCP and has no timing.
+
+Process trees were sampled every 10 ms. Across the modes, low / range of medians / peak CPU was 0.0 / 0.0 to 197.4 / 2021.4% direct and 0.0 / 0.0 to 199.5 / 1556.7% over MCP. RSS was 1.5 / 10.3 to 330.1 / 1047.9 MiB direct and 8.8 / 24.7 to 360.5 / 937.9 MiB over MCP. One logical core is 100%.
+
+The same Mac ran other work and its swap was almost full. This replaces the pass rule of the earlier session results, not their numbers.
+
+### Node checks on macOS and in Docker
+
+**28 December 2026.** Release `015469718b10` beat a new Docker container in **24 of 24** rounds with one check and **24 of 24** with four checks at once. A container that was already running was faster than NativeBuild in most rounds. The [comparison](measurement-template.md#compare-node-checks-on-macos-and-in-docker) ran the same `node check.mjs` on Node 26.12.1 after the same edit. NativeBuild's time includes the inspection and a private copy. The Docker routes have no review and read the checkout directly.
+
+Times are milliseconds over 24 rounds. Saved is the median paired difference, where a positive value favors NativeBuild. The last column counts the rounds that NativeBuild finished first.
+
+| Checks at once | Route | Low / median / peak | p95 | Saved | NativeBuild first |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | NativeBuild | 99.1 / 109.5 / 144.0 | 135.4 | - | - |
+| 1 | New container | 183.4 / 239.8 / 1262.1 | 631.5 | +129.5 | 24/24 |
+| 1 | Running container | 46.8 / 55.5 / 158.6 | 111.8 | -52.0 | 1/24 |
+| 4 | NativeBuild | 131.5 / 173.3 / 279.5 | 235.9 | - | - |
+| 4 | New container | 415.3 / 628.5 / 968.6 | 947.0 | +455.9 | 24/24 |
+| 4 | Running container | 81.2 / 112.5 / 327.5 | 314.4 | -47.2 | 5/24 |
+
+CPU and RSS are low / median / peak at 10 ms. One logical core is 100%. RSS is in MiB. The command columns cover the local process tree, which excludes work inside the container. The VM columns cover all of Docker Desktop, including unrelated containers that kept running, so they are not the cost of the check.
+
+| Checks at once | Route | Command CPU % | Command RSS | VM CPU % | VM RSS |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | NativeBuild | 54.1 / 96.5 / 113.9 | 2.1 / 13.3 / 52.7 | 0.0 / 89.0 / 578.1 | 1,076.2 / 1,484.3 / 1,640.5 |
+| 1 | New container | 0.0 / 0.0 / 99.1 | 2.1 / 31.0 / 31.9 | 0.0 / 370.0 / 727.9 | 1,025.9 / 1,479.6 / 1,629.4 |
+| 1 | Running container | 0.0 / 1.7 / 109.1 | 0.1 / 31.1 / 31.8 | 0.0 / 167.0 / 561.4 | 1,024.1 / 1,490.5 / 1,594.9 |
+| 4 | NativeBuild | 29.3 / 315.2 / 404.7 | 0.1 / 46.8 / 196.1 | 11.5 / 334.3 / 641.4 | 1,195.1 / 1,476.2 / 1,684.0 |
+| 4 | New container | 0.0 / 0.0 / 370.8 | 0.0 / 103.4 / 122.9 | 0.4 / 469.5 / 771.2 | 1,130.3 / 1,436.9 / 1,690.5 |
+| 4 | Running container | 0.0 / 4.1 / 374.0 | 1.5 / 117.6 / 121.1 | 0.8 / 400.3 / 728.3 | 1,117.2 / 1,403.8 / 1,635.7 |
+
+The host was an Apple M5 with 16 GiB, macOS 27.2.1 and Docker Engine 29.9.2. Swap was almost full and other work was active. The image was already present. The check itself is very short, so these numbers mostly show startup and cleanup. They don't predict the difference on a long test suite.
+
 ### Recover interrupted runs
 
 **28 December 2026.** `python3 -B tests/check_crash_recovery.py --measure` timed `history` on a synthetic timeline with 1,000 stored runs. Each case has 20 samples on one Apple silicon Mac that was also in use for other work. There is no paired comparison with the previous release. CPU and RSS were not measured.

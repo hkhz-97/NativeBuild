@@ -22,12 +22,17 @@ IDLE_SECONDS = 60
 
 
 def compare(direct, via, **extra):
-    """Pair each edit. The CLI's own execution time varies between equal runs."""
+    """Pair each edit. Only time outside the CLI's own execution counts against the limit.
+
+    Execution varies by more than the limit between equal runs, so wall time is reported, not judged.
+    """
     deltas = distribution([b.wall - a.wall for a, b in zip(direct, via)])
     outside = [distribution([row.wall - row.execution for row in rows]) for rows in (direct, via)]
+    added = distribution([(b.wall - b.execution) - (a.wall - a.execution) for a, b in zip(direct, via)])
     return dict(direct=report(direct), connected=report(via), paired_delta_ms=deltas,
                 outside_execution_ms=dict(direct=outside[0], connected=outside[1]),
-                passed=deltas["p95"] is not None and deltas["p95"] <= LIMIT_MS, **extra)
+                paired_outside_delta_ms=added,
+                passed=added["p95"] is not None and added["p95"] <= LIMIT_MS, **extra)
 
 
 def mode(binary, prepared, options, edits):

@@ -161,7 +161,7 @@ python3 -B tests/agent/sessions.py --binary "$candidate" --prepared "$prepared"
 python3 -B tests/agent/measure.py session --candidate "$candidate" --prepared "$prepared" --edits 24
 ```
 
-The [session probe](../tests/agent/measure_sessions.py) drives a direct session and an MCP session on separate copies through the same passing edits, failed assertions and repairs. Alternate which side runs first. Time from the request through the final reply. Report p95 paired added time against the 10 ms limit. Also report the wall time outside the CLI's recorded execution, because equal runs of the same tests vary by more than the limit. MCP results carry counts and no project output, so the first assertion or compiler error has no MCP timing. Use `--only` with a mode label, `watch` or `idle` to run one part. Add `--control` to compare the direct CLI with itself. If the control misses the limit, a miss over MCP is inconclusive. Record both.
+The [session probe](../tests/agent/measure_sessions.py) drives a direct session and an MCP session on separate copies through the same passing edits, failed assertions and repairs. Alternate which side runs first. Time from the request through the final reply. Subtract the CLI's recorded execution from both sides and compare the p95 of the paired difference with the 10 ms limit. Equal runs of the same tests vary by more than that, so report the difference in total wall time without judging it. MCP results carry counts and no project output, so the first assertion or compiler error has no MCP timing. Use `--only` with a mode label, `watch` or `idle` to run one part. Add `--control` to compare the direct CLI with itself. If the control misses the limit, a miss over MCP is inconclusive. Record both.
 
 The watch comparison times from the save through the result. Both watchers poll the source every 150 ms. Keep the seeded random delay before each save. A fixed alternation locks each side to one polling phase and reports a false difference. The idle check closes a warm session and samples the open connection for 60 seconds. It fails above 0.5% of one core, 32 MiB RSS or one process.
 
@@ -519,6 +519,17 @@ Use the [offline replay](benchmarks.md#replaying-project-live-test-timings) to s
 5. Match every file against its assignment exactly once. Compare the multiset of file and full test name pairs across reports, including status and skip counts. Require healthy applications before teardown and verify removal of the disposable services and storage. Preserve failed attempts in the history.
 
 Report the common preparation, queue delay, worker finish times, serial checks, cleanup and elapsed time through service teardown. Sample the foreground process tree. Identify any missing VM or detached service costs. A single ordered trial per configuration is a rehearsal. Repeat in alternating order before changing defaults.
+
+### Compare Node checks on macOS and in Docker
+
+The [driver](../tests/measure_docker_checks.py) runs `node check.mjs` from the public SQLite fixture through three routes. NativeBuild inspects the project and runs the approved task in a private copy. `docker run --rm` starts a new container. `docker exec` uses a container that is already running. Both container routes mount the checkout read-only and have no network. The comparison requires the same Node release on both sides.
+
+```sh
+docker pull "$(sed -n 's/^FROM \([^ ]*\) AS build/\1/p' fixtures/sqlite-web/Dockerfile)"
+python3 -B tests/measure_docker_checks.py --edits 24
+```
+
+Every round edits the source first and rotates the order of the routes. The second scenario starts four checks at once in separate checkouts. The first round of each scenario is discarded. Command samples cover the local process tree. VM samples cover all of Docker Desktop, including unrelated containers.
 
 ### Compare PostgreSQL on macOS and in Docker
 

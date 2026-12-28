@@ -36,8 +36,8 @@ OPEN = (
     "Requests and approval in OpenCode, and any check in Cursor",
     "Networked services with DNS",
     "Cold start on a second Mac",
-    "Hosted CI",
-    "Session latency limit",
+    "Agent checks on a clean hosted Mac",
+    "Session latency limit for isolated tests and watches",
 )
 
 

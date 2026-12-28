@@ -31,6 +31,16 @@ pub(in crate::runtime) struct Mounts {
     source: Option<Source>,
 }
 
+/// Volume data lives in one checkout, so its reservation does too.
+pub(in crate::runtime) fn volume_key(checkout: &str, name: &str) -> String {
+    resource_key("volume", format!("{checkout}:{name}"))
+}
+
+/// Earlier releases reserved the bare name for the whole Mac. Saved services keep that key.
+pub(in crate::runtime) fn legacy_volume_key(name: &str) -> String {
+    resource_key("volume", name)
+}
+
 fn relative(value: &str) -> R<()> {
     if value.is_empty()
         || value.len() > 1024
@@ -148,13 +158,17 @@ impl Mounts {
     }
 
     pub(in crate::runtime) fn key(&self) -> Option<String> {
-        self.name().map(|name| resource_key("volume", name))
+        self.volume
+            .as_ref()
+            .map(|volume| volume_key(&volume.project, &volume.name))
     }
 
     pub(in crate::runtime) fn validate(&self, checkout: &str, keys: &[String]) -> R<()> {
         if let Some(volume) = &self.volume {
             volume.validate(checkout)?;
-            if !keys.contains(&resource_key("volume", &volume.name)) {
+            if !keys.contains(&volume_key(checkout, &volume.name))
+                && !keys.contains(&legacy_volume_key(&volume.name))
+            {
                 return Err("Missing volume reservation".into());
             }
         }
