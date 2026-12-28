@@ -1,6 +1,6 @@
 ---
 name: nativebuild-compose
-description: Preview, start, replace, recover or tear down a local Compose stack.
+description: Answer which services a compose.yaml would start, in what order and what blocks them. Start, replace, recover or tear down that local stack.
 ---
 
 Read nativebuild_compose with action `plan` first. Name `services` to preview part of the stack. Dependencies are included. Report the order, blockers and required approvals. A preview starts nothing.

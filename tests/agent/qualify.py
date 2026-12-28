@@ -32,7 +32,7 @@ RECOVERY = {
 # Evidence that no local test can supply. Remove a line only with its recorded trial.
 OPEN = (
     "Apple Container on the release build and an unloaded host through MCP",
-    "Prompt trials, three per client and version",
+    "Prompt trials in OpenCode, and automatic selection in Codex",
     "Requests and approval in OpenCode, and any check in Cursor",
     "Networked services with DNS",
     "Cold start on a second Mac",

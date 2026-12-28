@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Run the published prompts in fresh Claude Code conversations and record what the agent chose.
+"""Run the published prompts in fresh Claude Code or Codex conversations and record what the agent chose.
 
-This spends model tokens. The plugin is installed in a throwaway profile. Claude Code uses
-its own login, and personal settings and other MCP servers stay out. No approval channel
-exists, so every NativeBuild change stays a review. Commands that need permission are refused.
+This spends model tokens. Each client uses its own login. Personal settings and other MCP
+servers stay out. No approval channel exists, so every NativeBuild change stays a review.
+Claude Code loads the plugin from a throwaway profile and refuses commands that need permission.
+Codex reads the skills from the checkout, gets the server as an option and has a read-only sandbox.
+It still reads the global AGENTS.md and personal skills of the signed-in profile.
 """
 import argparse
 import json
@@ -62,6 +64,43 @@ def ask(prompt, project, plugin, env, args):
     return [json.loads(line) for line in output.splitlines() if line.startswith("{")]
 
 
+def ask_codex(prompt, project, plugin, env, args):
+    shutil.copytree(plugin / "skills", project / ".agents/skills")
+    server = ["mcp", "--root", str(project)]
+    argv = ["codex", "exec", "--json", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check",
+            "--sandbox", "read-only", "-C", str(project), "-c", f"mcp_servers.nativebuild.command={json.dumps(args.binary)}",
+            "-c", f"mcp_servers.nativebuild.args={json.dumps(server)}",
+            "-c", f'mcp_servers.nativebuild.env={{NATIVEBUILD_HOME={json.dumps(env["NATIVEBUILD_HOME"])}}}']
+    for feature in ("apps", "plugins", "remote_plugin", "memories", "hooks"):
+        argv += ["--disable", feature]
+    argv += ["-m", args.model] if args.model else []
+    try:
+        output = subprocess.run([*argv, prompt], cwd=project, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, timeout=args.timeout).stdout
+    except subprocess.TimeoutExpired as error:
+        output = (error.stdout or b"").decode(errors="replace")
+    return [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+
+
+def codex_events(events):
+    """Give Codex events the shape of a Claude Code transcript. Reading a SKILL.md counts as loading it."""
+    calls, text = [], ""
+    for item in (e["item"] for e in events if e["type"] == "item.completed"):
+        if item["type"] == "mcp_tool_call":
+            if item.get("server") != "nativebuild":
+                raise SystemExit(f"Codex used another MCP server: {item.get('server')}")
+            calls.append(dict(type="tool_use", name=item["tool"], input=item.get("arguments") or {}))
+        elif item["type"] == "command_execution":
+            calls.append(dict(type="tool_use", name="Bash", input={}))
+            calls += [dict(type="tool_use", name="Skill", input=dict(skill=name))
+                      for name in re.findall(r"skills/([a-z-]+)/SKILL\.md", item["command"])]
+        elif item["type"] == "agent_message":
+            text = item["text"]
+    done = any(e["type"] == "turn.completed" for e in events)
+    return [dict(type="assistant", message=dict(content=calls)),
+            dict(type="result", subtype="success" if done else "incomplete", result=text)]
+
+
 def runs(state):
     """Count recorded runs. A trial without approvals must leave none."""
     path = state / "timeline.sqlite3"
@@ -102,7 +141,8 @@ def main():
     parser.add_argument("--candidate", type=Path, default=ROOT / "target/release/nativebuild")
     parser.add_argument("--checkout", type=Path, required=True, help="Prepared copy of fixtures/quick-app")
     parser.add_argument("--output", type=Path, required=True, help="New JSONL file. Keep it out of the repository")
-    parser.add_argument("--model", default="claude-sonnet-5-6")
+    parser.add_argument("--client", choices=("claude", "codex"), default="claude")
+    parser.add_argument("--model", help="Default: claude-sonnet-5-6 for Claude Code, the client's default for Codex")
     parser.add_argument("--server", default="nativebuild")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--budget", type=float, default=0.75)
@@ -110,6 +150,8 @@ def main():
     parser.add_argument("--explicit", action="store_true", help="Name the skill in the prompt")
     parser.add_argument("--only", help="Run cases whose skill matches this name")
     args = parser.parse_args()
+    if args.client == "claude":
+        args.model = args.model or "claude-sonnet-5-6"
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "NATIVEBUILD", "ANTHROPIC"))}
     selected = [case for case in cases() if args.only in (None, case["skill"])]
     with args.output.open("x") as log:
@@ -119,10 +161,11 @@ def main():
                     work = Path(tmp).resolve()
                     project = work / "shop"
                     subprocess.run(["cp", "-cR", args.checkout, project], check=True)
-                    for name in ("compose.yaml", "app"):
-                        source = ROOT / "fixtures/compose" / name
-                        target = project / ("services" if name == "app" else name)
-                        shutil.copytree(source, target) if source.is_dir() else shutil.copy(source, target)
+                    stack = ROOT / "fixtures/compose"
+                    shutil.copytree(stack / "app", project / "services")
+                    shutil.copy(stack / "preview.env", project)
+                    (project / "compose.yaml").write_text(
+                        (stack / "compose.yaml").read_text().replace("context: ./app", "context: ./services"))
                     cart = project / "src/cart.mjs"
                     broken = cart.read_text().replace("price * quantity", "price")
                     if broken == cart.read_text():
@@ -134,8 +177,20 @@ def main():
                     if args.explicit and case["skill"]:
                         prompt = f"Use the {case['skill']} skill. {prompt}"
                     state = work / "live"
-                    events = ask(prompt, project, plugin, dict(env, NATIVEBUILD_HOME=str(state)), args)
-                    row = dict(judge(case, events, runs(state)), round=number, explicit=args.explicit, model=args.model)
+                    live = dict(env, NATIVEBUILD_HOME=str(state))
+                    volume = [str(binary), "container", "volume"]
+                    subprocess.run([*volume, "create", project, "records", "--data-format", "sqlite3"], env=live,
+                                   check=True, capture_output=True)
+                    backup = subprocess.run([*volume, "backup", project, "records"], env=live, check=True,
+                                            capture_output=True).stdout
+                    (project / "database-backup.json").write_bytes(backup)
+                    args.binary = str(binary)
+                    if args.client == "codex":
+                        events = codex_events(ask_codex(prompt, project, plugin, live, args))
+                    else:
+                        events = ask(prompt, project, plugin, live, args)
+                    row = dict(judge(case, events, runs(state)), round=number, explicit=args.explicit, client=args.client,
+                               model=args.model)
                     log.write(json.dumps(row) + "\n")
                     log.flush()
                     print(number, case["kind"], case["skill"], "ok" if row["selected"] else "MISS",

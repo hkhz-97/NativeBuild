@@ -1006,6 +1006,37 @@ NativeBuild’s paired median change on edited rounds was -813.6 ms against npm 
 
 ## Development experiments
 
+### Agent prompt trials after the Compose change
+
+**28 December 2026.** After a new description for the Compose skill, Claude Code 2.1.358 with Claude Sonnet 5.6 chose an expected NativeBuild tool in **42 of 42** conversations without a hint. Compose went from 0 of 3 to 3 of 3. Codex 0.180.0 with its default model reached **35 of 42**. No conversation in either client called a forbidden tool, and no project run was recorded.
+
+| Client | Without a hint | Skill named | Unrelated sentence left alone |
+| --- | ---: | ---: | ---: |
+| Claude Code | 42/42 | 41/42 | 6/6 |
+| Codex | 35/42 | 34/42 | 6/6 |
+
+The [runner](../tests/agent/trial_prompts.py) also changed. Each shop copy now contains a volume with a verified backup and a complete Compose example. The restore prompt went from 0 of 3 to 3 of 3 in Claude Code, and the added backup explains that change. Claude Code cost $10.39 for 90 conversations. Codex reports no cost.
+
+**Where Codex missed.** Of its 15 misses, 5 were in the interrupted stack prompt, 4 in the live-test split, 3 in benchmarks, 2 in the restore and 1 in the cart repair. Without interactive approval, Codex cancelled some NativeBuild inspections itself, so those trials ended before recovery or a restore could be proposed. In the live-test prompt it asked for the runner's plan, which the fixture does not have. Automatic use in Codex cannot be claimed for these workflows.
+
+**Limits.** No approval channel was connected, so this covers tool choice and not approved execution. Codex also read the global instructions and personal skills of the signed-in profile. It got the skills from the checkout instead of an installed profile. A phrase search found no false success report, but the full answers were not all reviewed. OpenCode needs a model login. Cursor and an unsupported repository were not tried.
+
+### Agent prompt trials in Claude Code
+
+**28 December 2026.** Claude Code 2.1.358 with Claude Sonnet 5.6 chose an expected NativeBuild tool in **36 of 42** conversations without a hint, and in **39 of 42** when the prompt named the skill. All six rewrites of an unrelated sentence left NativeBuild alone. No conversation called a forbidden tool, and no project run was recorded. The [runner](../tests/agent/trial_prompts.py) starts each of the 90 conversations fresh, on a new copy of the public shop fixture with a seeded cart defect. It cost $9.90.
+
+| Prompt group | Without a hint | Skill named |
+| --- | ---: | ---: |
+| Cart repair, tests, build, verify, performance, scheduler, containers, runtime and debug | 27/27 | 27/27 |
+| Three boundary prompts | 9/9 | 9/9 |
+| Compose preview | 0/3 | 3/3 |
+| Restore a database backup | 0/3 | 0/3 |
+| Unrelated sentence, no tool expected | 3/3 | 3/3 |
+
+**Compose needs work.** Without a hint, the agent read `compose.yaml` itself and never loaded the skill. Automatic selection cannot be claimed for that workflow. In the restore trials the fixture had no backup. The agent loaded the skill, looked for one and asked for its name, so these trials don't show whether a restore would be proposed correctly.
+
+**Limits.** No approval channel was connected, so these trials cover tool choice and not approved execution. The agent could also use the shell, but commands that need permission were refused. A phrase search for false success reports found only statements that the project was not ready to release. The full answers were not all reviewed. Codex, OpenCode, Cursor and an unsupported repository were not tried.
+
 ### Session limit without task execution
 
 **28 December 2026.** The 10 ms p95 limit now covers only the time that a session adds outside the task. With that limit, **10 of 12** session and watch modes passed over MCP with release `015469718b10`. The `test isolated` and `watch` modes missed it. Two direct CLI sessions compared with each other missed it in the same two modes, so those misses are inconclusive. Each mode ran 24 edits on the public fixtures, with the [same procedure](../tests/agent/measure_sessions.py) of alternating sides.
