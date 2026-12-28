@@ -7,7 +7,7 @@ use nix::{
 };
 use std::ffi::OsStr;
 use std::os::unix::{
-    fs::{FileTypeExt, PermissionsExt},
+    fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     process::CommandExt,
 };
 use std::path::{Path, PathBuf};
@@ -17,6 +17,10 @@ use std::{env, fs, thread};
 use tempfile::TempDir;
 
 const PORT: &str = "5432";
+// macOS limits the length of a Unix socket path. Keep it independent of TMPDIR.
+const HOMES: &str = "/tmp";
+// Clusters named nativebuild-pg-* without v2 come from releases that held no lock.
+const PREFIX: &str = "nativebuild-pg-v2-";
 
 fn foreign(name: &OsStr) -> bool {
     name == "DATABASE_URL"
@@ -69,10 +73,74 @@ pub(crate) fn tools(project: &Path) -> Option<PathBuf> {
     env::var_os("PATH").and_then(|path| tools_in(project, &path))
 }
 
+fn command(bin: &Path, socket: &Path, name: &str) -> R<Command> {
+    let mut cmd = Command::new(bin.join(name));
+    cmd.env_clear()
+        .env("LC_ALL", "C")
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", socket)
+        .env("TMPDIR", socket)
+        .current_dir(socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .process_group(0);
+    crate::core::lease::inherit(&mut cmd)?;
+    Ok(cmd)
+}
+
+/// Remove clusters whose controller died. The controller locks the folder before
+/// initdb creates data/, and the kernel drops that lock when it exits. No signal is
+/// needed: a server checks its postmaster.pid every minute and exits without it.
+pub(crate) fn sweep() {
+    sweep_in(Path::new(HOMES));
+}
+
+fn sweep_in(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(PREFIX.as_bytes())
+        {
+            continue;
+        }
+        let home = entry.path();
+        let Ok(guard) = fs::File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY | nix::libc::O_CLOEXEC)
+            .open(&home)
+        else {
+            continue;
+        };
+        let owned = guard.metadata().is_ok_and(|meta| {
+            meta.uid() == unsafe { nix::libc::geteuid() } && meta.mode() & 0o077 == 0
+        });
+        let data = home.join("data");
+        if !owned
+            || guard.try_lock().is_err()
+            || !data.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+        {
+            continue;
+        }
+        let _ = fs::remove_file(data.join("postmaster.pid"));
+        // A server that is still exiting can add a file. The next sweep retries.
+        let _ = fs::remove_dir_all(&home);
+    }
+}
+
 pub struct Server {
+    // Held until the controller exits, so that sweep() leaves this cluster alone.
+    _guard: fs::File,
     home: Option<TempDir>,
     socket: PathBuf,
     child: Child,
+    #[cfg(test)]
+    initialized: Option<Instant>,
+    #[cfg(test)]
+    stopped: Option<Instant>,
 }
 
 impl Server {
@@ -94,27 +162,16 @@ impl Server {
         check()?;
         let bin = tools_in(project, &env::var_os("PATH").unwrap_or_default())
             .ok_or("Missing PostgreSQL 18 initdb and postgres on PATH")?;
-        // macOS limits the length of a Unix socket path. Keep it independent of TMPDIR.
+        sweep();
         let home = tempfile::Builder::new()
-            .prefix("nativebuild-pg-")
+            .prefix(PREFIX)
             .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in("/tmp")?;
+            .tempdir_in(HOMES)?;
+        let guard = fs::File::open(home.path())?;
+        guard.try_lock()?;
         let socket = home.path().canonicalize()?;
         let data = socket.join("data");
-        let command = |name: &str| -> R<Command> {
-            let mut cmd = Command::new(bin.join(name));
-            cmd.env_clear()
-                .env("LC_ALL", "C")
-                .env("PATH", "/usr/bin:/bin")
-                .env("HOME", &socket)
-                .env("TMPDIR", &socket)
-                .current_dir(&socket)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .process_group(0);
-            crate::core::lease::inherit(&mut cmd)?;
-            Ok(cmd)
-        };
+        let command = |name: &str| command(&bin, &socket, name);
         for name in ["initdb", "postgres"] {
             let out = command(name)?
                 .arg("--version")
@@ -144,9 +201,14 @@ impl Server {
             .spawn()?;
         trace::child_started();
         let mut server = Self {
+            _guard: guard,
             home: Some(home),
             socket: socket.clone(),
             child,
+            #[cfg(test)]
+            initialized: None,
+            #[cfg(test)]
+            stopped: None,
         };
         loop {
             check()?;
@@ -158,11 +220,21 @@ impl Server {
             }
             thread::sleep(Duration::from_millis(5));
         }
-        server.child = command("postgres")?
+        #[cfg(test)]
+        {
+            server.initialized = Some(Instant::now());
+        }
+        server.launch(command("postgres")?, check)?;
+        eprintln!("PostgreSQL startup: {} ms", start.elapsed().as_millis());
+        Ok(server)
+    }
+
+    fn launch(&mut self, mut command: Command, check: impl Fn() -> R<()>) -> R<()> {
+        self.child = command
             .arg("-D")
-            .arg(&data)
+            .arg(self.socket.join("data"))
             .args(["-h", "", "-p", PORT, "-k"])
-            .arg(&socket)
+            .arg(&self.socket)
             .args([
                 "-c",
                 "unix_socket_permissions=0700",
@@ -173,12 +245,11 @@ impl Server {
         trace::child_started();
         loop {
             check()?;
-            if server.child.try_wait()?.is_some() {
+            if self.child.try_wait()?.is_some() {
                 return Err("PostgreSQL exited before it was ready".into());
             }
-            if server.ready() {
-                eprintln!("PostgreSQL startup: {} ms", start.elapsed().as_millis());
-                return Ok(server);
+            if self.ready() {
+                return Ok(());
             }
             thread::sleep(Duration::from_millis(5));
         }
@@ -284,6 +355,10 @@ impl Server {
             let _ = killpg(pid, Signal::SIGKILL);
             status = Some(self.child.wait()?);
         }
+        #[cfg(test)]
+        {
+            self.stopped = Some(Instant::now());
+        }
         self.home.take().unwrap().close()?;
         eprintln!("PostgreSQL shutdown: {} ms", start.elapsed().as_millis());
         if !status.is_some_and(|s| s.success()) {
@@ -305,6 +380,69 @@ mod tests {
     use std::cell::Cell;
     use std::os::unix::fs::symlink;
 
+    // Controlled over private pipes by tests/measure_postgres_comparison.py.
+    // Keep restart out of the public integration API.
+    #[test]
+    #[ignore = "requires the PostgreSQL comparison driver"]
+    fn comparison_server() -> R<()> {
+        use std::io::{self, Write};
+        if env::var("NATIVEBUILD_COMPARE_DATABASE").as_deref() != Ok("1") {
+            return Ok(());
+        }
+        let expect = |request: &str| -> R<()> {
+            let mut line = String::new();
+            io::stdin().read_line(&mut line)?;
+            if line.trim_end() != request {
+                return Err("Comparison driver disconnected".into());
+            }
+            Ok(())
+        };
+        let send = |value: serde_json::Value| -> R<()> {
+            println!("\nNB48 {value}");
+            io::stdout().flush()?;
+            Ok(())
+        };
+        let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+        let project = env::current_dir()?;
+        let start = Instant::now();
+        let mut server = Server::start(&project, || Ok(false))?;
+        let initialized = server.initialized.unwrap();
+        server.configure(&mut Command::new("node"))?;
+        send(serde_json::json!({
+            "init_ms": ms(initialized - start), "start_ms": ms(initialized.elapsed()),
+            "host": server.socket, "pid": server.child.id()
+        }))?;
+        expect("restart")?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let check = || -> R<()> {
+            if Instant::now() > deadline {
+                return Err("PostgreSQL restart timed out".into());
+            }
+            Ok(())
+        };
+        assert!(server.ready() && server.child.try_wait()?.is_none());
+        kill(Pid::from_raw(server.child.id() as i32), Signal::SIGINT)?;
+        while server.child.try_wait()?.is_none() {
+            check()?;
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(server.child.wait()?.success());
+        assert!(!server.socket.join("data/postmaster.pid").exists());
+        assert!(!server.socket.join(format!(".s.PGSQL.{PORT}")).exists());
+        let bin = tools(&project).ok_or("PostgreSQL tools disappeared")?;
+        server.launch(command(&bin, &server.socket, "postgres")?, check)?;
+        server.configure(&mut Command::new("node"))?;
+        send(serde_json::json!({"pid": server.child.id()}))?;
+        expect("stop")?;
+        let stopping = Instant::now();
+        server.stop()?;
+        let stopped = server.stopped.unwrap();
+        assert!(!server.socket.exists());
+        send(serde_json::json!({
+            "stop_ms": ms(stopped - stopping), "cleanup_ms": ms(stopped.elapsed())
+        }))
+    }
+
     #[test]
     fn rejects_external_connections_and_project_supplied_tools() -> R<()> {
         for key in [
@@ -324,6 +462,38 @@ mod tests {
         symlink("/bin/sh", bin.join("postgres"))?;
         symlink("/bin/sh", bin.join("initdb"))?;
         assert!(tools_in(root.path(), bin.as_os_str()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn sweep_removes_only_abandoned_private_clusters() -> R<()> {
+        let root = tempfile::tempdir()?;
+        let make = |name: &str, mode: u32| -> R<PathBuf> {
+            let home = root.path().join(name);
+            fs::create_dir_all(home.join("data"))?;
+            fs::write(home.join("data/postmaster.pid"), "1")?;
+            fs::set_permissions(&home, fs::Permissions::from_mode(mode))?;
+            Ok(home)
+        };
+        let dead = make("nativebuild-pg-v2-dead", 0o700)?;
+        let live = make("nativebuild-pg-v2-live", 0o700)?;
+        let guard = fs::File::open(&live)?;
+        guard.try_lock()?;
+        let open = make("nativebuild-pg-v2-open", 0o755)?;
+        let old = make("nativebuild-pg-old", 0o700)?;
+        let starting = root.path().join("nativebuild-pg-v2-starting");
+        fs::create_dir(&starting)?;
+        fs::set_permissions(&starting, fs::Permissions::from_mode(0o700))?;
+        symlink(&old, root.path().join("nativebuild-pg-v2-link"))?;
+        sweep_in(root.path());
+        assert!(!dead.exists());
+        for kept in [&live, &open, &old] {
+            assert!(kept.join("data/postmaster.pid").exists());
+        }
+        assert!(starting.exists());
+        drop(guard);
+        sweep_in(root.path());
+        assert!(!live.exists());
         Ok(())
     }
 

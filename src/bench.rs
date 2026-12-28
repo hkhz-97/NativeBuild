@@ -46,7 +46,7 @@ pub fn measure(
             };
             admission
         };
-        let mut prepared = Prepared::new(root, name, token, task::Mode::Benchmark)?;
+        let mut prepared = Prepared::new(root, name, token, task::Mode::Benchmark, &admission)?;
         let launched = Instant::now();
         let Some(status) = prepared.execute(&interrupted, || Ok(false), &mut admission)? else {
             return Ok(None);

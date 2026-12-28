@@ -58,6 +58,7 @@ impl Candidate {
 // when that worker holds more than one of the requested keys.
 struct Reservation<'a> {
     head: &'a Candidate,
+    services: &'a super::service::Reservations,
     demand: super::Demand,
     capacity_mib: Option<u64>,
     global: super::Slots,
@@ -65,14 +66,16 @@ struct Reservation<'a> {
 }
 
 impl<'a> Reservation<'a> {
-    fn after_blockers_exit(head: &'a Candidate, active: &Occupancy) -> Self {
+    fn after_blockers_exit(head: &'a Candidate, active: &'a Occupancy) -> Self {
         let mut global = super::Slots::default();
         let mut project = super::Slots::default();
-        let mut demand = super::Demand::default();
+        // A service stays alive when its startup releases a worker slot.
+        let mut demand = active.services.demand();
+        demand.add(active.services.additional(&head.req.keys));
         let holders = active
             .holders
             .iter()
-            .filter(|h| !h.keys.iter().any(|key| head.req.keys.contains(key)));
+            .filter(|h| !super::conflicts(&h.keys, &head.req.keys));
         for holder in holders.clone() {
             global.add(holder);
             demand.add(holder.demand);
@@ -87,10 +90,13 @@ impl<'a> Reservation<'a> {
         // can release on that same exit, so the guaranteed amounts overlap.
         let mut credit = super::Demand::default();
         let mut release = |in_class: &dyn Fn(&super::Holder) -> bool| {
-            if req.plan.is_none() {
-                return;
-            }
             let possible = holders.clone().filter(|h| in_class(h));
+            if req.plan.is_none() {
+                return possible
+                    .map(|h| super::slot_count(&h.keys))
+                    .min()
+                    .unwrap_or(1);
+            }
             let cpu = possible
                 .clone()
                 .map(|h| h.demand.millicores)
@@ -102,33 +108,36 @@ impl<'a> Reservation<'a> {
                 .unwrap_or_default();
             credit.millicores = credit.millicores.max(cpu);
             credit.memory_mib = credit.memory_mib.max(memory);
+            1
         };
         if req.full && project.full >= req.project_full {
-            release(&|h| h.project == req.project && h.full);
-            project.release_full();
-            global.release_full();
+            let slots = release(&|h| h.project == req.project && h.full);
+            project.release_full(slots);
+            global.release_full(slots);
         }
         if req.heavy && project.heavy >= req.project_heavy {
-            release(&|h| h.project == req.project && h.heavy);
-            project.release_heavy();
-            global.release_heavy();
+            let slots = release(&|h| h.project == req.project && h.heavy);
+            project.release_heavy(slots);
+            global.release_heavy(slots);
+        }
+        let shortage =
+            (project.total + super::slot_count(&req.keys)).saturating_sub(req.per_project);
+        let after_project = global.total.saturating_sub(shortage);
+        if shortage > 0 {
+            release(&|h| h.project == req.project);
         }
         if req.full && global.full >= req.max_full {
-            release(&|h| h.full);
-            global.release_full();
+            global.release_full(release(&|h| h.full));
         }
         if req.heavy && global.heavy >= req.max_heavy {
-            release(&|h| h.heavy);
-            global.release_heavy();
+            global.release_heavy(release(&|h| h.heavy));
         }
-        if project.total >= req.per_project {
-            release(&|h| h.project == req.project);
-            global.total = global.total.saturating_sub(1);
-        }
+        global.total = global.total.min(after_project);
         demand.millicores -= credit.millicores;
         demand.memory_mib -= credit.memory_mib;
         Self {
             head,
+            services: &active.services,
             capacity_mib: active
                 .host
                 .as_ref()
@@ -148,6 +157,7 @@ impl<'a> Reservation<'a> {
         if let (Some(older), Some(mut younger)) = (old.plan, new.plan) {
             let mut required = self.demand;
             required.add(older.demand);
+            younger.demand.add(self.services.additional(&new.keys));
             if let Some(cap) = self.capacity_mib {
                 younger.memory_limit = younger.memory_limit.min(cap);
             }
@@ -156,10 +166,11 @@ impl<'a> Reservation<'a> {
             }
         }
         let global = &self.global;
-        if global.total >= old.concurrent - 1
+        let slots = super::slot_count(&old.keys) + super::slot_count(&new.keys);
+        if global.total + slots > old.concurrent
             || (old.heavy && new.heavy && global.heavy >= old.max_heavy - 1)
             || (old.full && new.full && global.full >= old.max_full - 1)
-            || old.keys.iter().any(|key| new.keys.contains(key))
+            || super::conflicts(&old.keys, &new.keys)
         {
             return true;
         }
@@ -167,7 +178,7 @@ impl<'a> Reservation<'a> {
             return false;
         }
         let local = &self.project;
-        local.total >= old.per_project - 1
+        local.total + slots > old.per_project
             || (old.heavy && new.heavy && local.heavy >= old.project_heavy - 1)
             || (old.full && new.full && local.full >= old.project_full - 1)
     }
@@ -367,6 +378,63 @@ mod tests {
             select(&Occupancy::default(), &queue, 61_000, false),
             Some(1)
         );
+    }
+
+    #[test]
+    fn fair_backfill_keeps_running_siblings_in_the_reserved_capacity() {
+        let start = |id, name| {
+            let mut candidate = job(id, "app", false, &[]);
+            candidate.req =
+                super::super::tests::stack_request(&"a".repeat(64), name, &"b".repeat(32));
+            candidate
+        };
+        let mut active = Occupancy::default();
+        let mut blocker = job(0, "other", false, &["operator"]);
+        blocker.req.heavy = false;
+        occupy(&mut active, &blocker);
+        let mut queue = [start(1, "api"), start(2, "web")];
+        queue[0].req.keys.push("operator".into());
+        assert_eq!(select(&active, &queue, 61_000, false), Some(2));
+        // The third sibling can stay active when the operator lock is released.
+        occupy(&mut active, &start(0, "db"));
+        assert_eq!(select(&active, &queue, 61_000, false), None);
+    }
+
+    #[test]
+    fn fair_backfill_counts_both_lanes_on_either_side_of_a_reservation() {
+        let mut active = Occupancy::default();
+        let mut blocker = job(1, "other", false, &["busy"]);
+        blocker.req.heavy = false;
+        occupy(&mut active, &blocker);
+        for wide in [0, 1] {
+            let mut queue = [job(2, "app", false, &["busy"]), job(3, "app", false, &[])];
+            queue[wide].req.keys.push(super::super::extra_slot("tree"));
+            queue[wide].req.full = true;
+            queue[1 - wide].req.heavy = false;
+            assert_eq!(select(&active, &queue, 100, false), Some(3));
+            assert_eq!(select(&active, &queue, 61_000, false), None);
+            queue[0].req.per_project = 3;
+            assert_eq!(select(&active, &queue, 61_000, false), Some(3));
+            queue[0].req.concurrent = 3;
+            occupy(&mut active, &job(4, "running", false, &[]));
+            assert_eq!(select(&active, &queue, 61_000, false), None);
+            active = Occupancy::default();
+            occupy(&mut active, &blocker);
+        }
+    }
+
+    #[test]
+    fn mandatory_two_lane_exit_releases_both_slots_for_backfill() {
+        let mut active = Occupancy::default();
+        occupy(
+            &mut active,
+            &job(1, "owner", true, &[&super::super::extra_slot("one")]),
+        );
+        let mut old = job(2, "blocked", true, &[&super::super::extra_slot("two")]);
+        old.req.concurrent = 3;
+        let mut next = job(3, "other", false, &[]);
+        next.req.heavy = false;
+        assert_eq!(select(&active, &[old, next], 61_000, false), Some(3));
     }
 
     #[test]

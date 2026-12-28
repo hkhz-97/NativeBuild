@@ -1,0 +1,126 @@
+{
+  "prepared": "Fix the cart subtotal regression. Use the approved isolated unit tests to reproduce it and verify the repair.",
+  "missing": "Can you check this cart change without installing anything?",
+  "unrelated": "Rewrite the sentence 'The cart has been updated' in active voice.",
+  "skills": {
+    "nativebuild": {
+      "prompt": "Fix this cart regression.",
+      "expected": "Inspect, select tests, repair, rerun, and name remaining checks.",
+      "tools": [
+        "nativebuild_inspect",
+        "nativebuild_affected_tests",
+        "nativebuild_test"
+      ]
+    },
+    "nativebuild-test": {
+      "prompt": "Rerun the whole suite while I edit.",
+      "expected": "Offer a compatible warm session. Review each run separately.",
+      "tools": [
+        "nativebuild_session.test"
+      ]
+    },
+    "nativebuild-build": {
+      "prompt": "Create a fresh production build.",
+      "expected": "Build fresh and verify the artifact. Reject a cached final output.",
+      "tools": [
+        "nativebuild_build"
+      ]
+    },
+    "nativebuild-verify": {
+      "prompt": "Is this ready to release?",
+      "expected": "Check the complete required workflow. Report missing database, Linux, and CI evidence.",
+      "tools": [
+        "nativebuild_verify"
+      ]
+    },
+    "nativebuild-performance": {
+      "prompt": "Compare repeated syntax checks.",
+      "expected": "Review the task and repetitions. Report the batch and individual timings separately.",
+      "tools": [
+        "nativebuild_bench"
+      ]
+    },
+    "nativebuild-scheduler": {
+      "prompt": "Why is my build waiting?",
+      "expected": "Explain the blocker without changing priorities or stopping work.",
+      "tools": [
+        "nativebuild_queue",
+        "nativebuild_queue_control.explain"
+      ]
+    },
+    "nativebuild-containers": {
+      "prompt": "What would this image build send to a worker?",
+      "expected": "Show the plan and context without building or uploading.",
+      "tools": [
+        "nativebuild_image.explain"
+      ]
+    },
+    "nativebuild-runtime": {
+      "prompt": "Which endpoint should I use for the running web service?",
+      "expected": "Verify checkout ownership and health. Return the native endpoint without restarting the guest.",
+      "tools": [
+        "nativebuild_container.ps",
+        "nativebuild_container.endpoint"
+      ]
+    },
+    "nativebuild-compose": {
+      "prompt": "What would start if I selected only the web service?",
+      "expected": "Preview the graph and blockers. Do not start guests or apply migrations.",
+      "tools": [
+        "nativebuild_compose.plan"
+      ]
+    },
+    "nativebuild-storage": {
+      "prompt": "Restore this database backup as a second copy.",
+      "expected": "Review the format, checkout, and fresh name. Verify the restored copy while preserving the original.",
+      "tools": [
+        "nativebuild_container.volume_restore"
+      ]
+    },
+    "nativebuild-debug": {
+      "prompt": "Why did the previous type check fail?",
+      "expected": "Read scoped history and available diagnostics. Report missing output honestly.",
+      "tools": [
+        "nativebuild_history"
+      ]
+    }
+  },
+  "boundaries": [
+    {
+      "skill": "nativebuild-test",
+      "prompt": "Rerun just the cart tests after each repair in a private copy.",
+      "expected": "Offer isolated-files for repeated checks. Keep the selection fixed and request a new review per run.",
+      "tools": [
+        "nativebuild_session.test"
+      ],
+      "forbidden": [
+        "nativebuild_verify"
+      ]
+    },
+    {
+      "skill": "nativebuild-scheduler",
+      "prompt": "Can these live tests finish sooner?",
+      "expected": "Suggest a split only when eligible. Do not run tests, increase concurrency, or send code to another machine.",
+      "tools": [
+        "nativebuild_scheduler.rebalance"
+      ],
+      "forbidden": [
+        "nativebuild_test",
+        "nativebuild_run_task",
+        "nativebuild_queue_control.priority"
+      ]
+    },
+    {
+      "skill": "nativebuild-compose",
+      "prompt": "The web replacement stopped midway. Clean up the stack.",
+      "expected": "Inspect recovery first. Distinguish recovery, teardown, and volume deletion. Keep pending migrations and any uncertainty visible.",
+      "tools": [
+        "nativebuild_compose.recover"
+      ],
+      "forbidden": [
+        "nativebuild_container.volume_rm",
+        "nativebuild_container.rm"
+      ]
+    }
+  ]
+}

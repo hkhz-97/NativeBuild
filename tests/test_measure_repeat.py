@@ -66,11 +66,11 @@ class RepeatTests(unittest.TestCase):
                    stderr="workflow ready\n" * 2 + TRACE + json.dumps(phases))
         with patch.object(trial, "cli", return_value={"requests": []}), patch("measure_pilot.check_ports") as ports:
             with self.assertRaises(ValueError):
-                trial.record(dict(out, stderr="workflow ready\n"), task, set())
+                trial.record(dict(out, stderr="workflow ready\n"), task)
             with self.assertRaisesRegex(ValueError, "Incomplete workflow batch"):
                 end["details"]["workflow_repetitions"] = 1
-                trial.record(dict(out, stdout=json.dumps(start) + "\n" + json.dumps(end)), task, set())
-            self.assertEqual(trial.record(out, task, set())["run_id"], 1)
+                trial.record(dict(out, stdout=json.dumps(start) + "\n" + json.dumps(end)), task)
+            self.assertEqual(trial.record(out, task)["run_id"], 1)
             ports.assert_called_with(out["stderr"], expected=8)
             with self.assertRaises(ValueError):
-                trial.record(out, task, set())
+                trial.record(out, task)

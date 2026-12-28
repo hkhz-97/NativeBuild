@@ -135,12 +135,38 @@ impl Lease {
         work()
     }
 
+    // Keep ownership through the terminal commit, including a possible
+    // rollback. Recovery must not mistake the caller for a crashed owner.
+    // Return the legacy lock so the caller can hold it across the write.
+    pub fn finish_workers(&mut self) -> (Option<File>, bool) {
+        let Some(workers) = self.workers.take() else {
+            return (None, false);
+        };
+        let workers = match Arc::try_unwrap(workers) {
+            Ok(workers) => workers,
+            Err(shared) => {
+                self.workers = Some(shared);
+                return (None, false);
+            }
+        };
+        drop(workers.groups);
+        let state = paths(&self.home, &self.key).and_then(|[_, child]| {
+            after_close(State::Orphaned, || probe_files([(&child, State::Orphaned)]))
+        });
+        (workers.heavy, matches!(state, Ok(State::Gone)))
+    }
+
+    pub fn release_finished(&mut self) -> R<()> {
+        self.owner.take();
+        remove(&self.home, &self.key)
+    }
+
     pub fn retire(&mut self) -> R<State> {
         // Close only our descriptors. Explicitly unlocking would also
         // discard the lock on the open file description held by a child.
         self.workers.take();
         self.owner.take();
-        probe(&self.home, &self.key)
+        after_close(State::Active, || probe(&self.home, &self.key))
     }
 }
 
@@ -191,9 +217,27 @@ pub fn inherit(command: &mut Command) -> R<()> {
     Ok(())
 }
 
+// A concurrent fork retains a close-on-exec descriptor until exec. Recheck
+// outside the transaction and never free a claim without proof of exit.
+fn after_close(held: State, probe: impl Fn() -> R<State>) -> R<State> {
+    let mut state = probe()?;
+    for delay in [250, 500, 1000, 2000, 4000, 8000] {
+        if state != held {
+            break;
+        }
+        std::thread::sleep(Duration::from_micros(delay));
+        state = probe()?;
+    }
+    Ok(state)
+}
+
 pub fn probe(home: &Path, key: &str) -> R<State> {
     let [owner, child] = paths(home, key)?;
-    for (path, active) in [(&owner, State::Active), (&child, State::Orphaned)] {
+    probe_files([(&owner, State::Active), (&child, State::Orphaned)])
+}
+
+fn probe_files<const N: usize>(files: [(&Path, State); N]) -> R<State> {
+    for (path, active) in files {
         let mut file = match open(path, false) {
             Ok(f) => f,
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -335,6 +379,24 @@ mod tests {
 
     #[test]
     fn only_a_live_scope_can_launch_with_an_inherited_lease() -> R<()> {
+        // The assertion needs the child's pre_exec error on the parent's
+        // pipe. In the parallel macOS harness we have observed a SIGKILL
+        // before that error arrives. Run the fork in a dedicated process.
+        const PROBE: &str = "NATIVEBUILD_TEST_RETIRED_COMMAND";
+        if std::env::var_os(PROBE).is_none() {
+            let status = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "core::lease::tests::only_a_live_scope_can_launch_with_an_inherited_lease",
+                    "--test-threads=1",
+                ])
+                .env(PROBE, "1")
+                .stdout(Stdio::null())
+                .status()?;
+            // A filter matching no tests exits zero and must not pass.
+            assert_eq!(status.code(), Some(13));
+            return Ok(());
+        }
         let home = tempfile::tempdir()?;
         let mut lease = Lease::new(home.path())?;
         let mut command = Command::new("/usr/bin/true");
@@ -342,12 +404,36 @@ mod tests {
         assert_eq!(probe(home.path(), lease.key())?, State::Active);
         assert!(command.status()?.success());
         lease.retire()?;
-        assert!(command.spawn().is_err());
+        let err = command.spawn().expect_err("retired command launched");
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
         // A concurrent fork can retain a close-on-exec descriptor until exec.
         eventually(|| probe(home.path(), lease.key()).unwrap() == State::Gone);
         remove(home.path(), lease.key())?;
         remove(home.path(), lease.key())?;
         assert_eq!(std::fs::read_dir(home.path())?.count(), 0);
+        home.close()?;
+        std::process::exit(13);
+    }
+
+    #[test]
+    fn uncertain_worker_exit_keeps_owner_and_legacy_locks_through_finish() -> R<()> {
+        let home = tempfile::tempdir()?;
+        let mut lease = Lease::new(home.path())?;
+        let lock = home.path().join("heavy.lock");
+        let legacy = File::create_new(&lock)?;
+        legacy.try_lock_shared()?;
+        lease.share(&legacy)?;
+        drop(legacy);
+        let [_, child] = paths(home.path(), lease.key())?;
+        // A truncated process group record cannot prove exit.
+        File::options().write(true).open(&child)?.set_len(1)?;
+        let (held, gone) = lease.finish_workers();
+        assert!(!gone);
+        assert_eq!(probe(home.path(), lease.key())?, State::Active);
+        let other = File::open(lock)?;
+        assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+        drop(held);
+        eventually(|| other.try_lock().is_ok());
         Ok(())
     }
 

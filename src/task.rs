@@ -31,14 +31,54 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub mod session;
+
 pub struct Interrupts {
     stop: Arc<AtomicBool>,
     exited: UnixStream,
+    child_handler: signal_hook::SigId,
+}
+
+impl Drop for Interrupts {
+    fn drop(&mut self) {
+        signal_hook::low_level::unregister(self.child_handler);
+    }
 }
 
 impl Interrupts {
+    // Sibling controllers share cancellation, but each must wake for its
+    // own child exits. A single pipe lets a sibling consume the notification.
+    pub(crate) fn worker(&self) -> R<Self> {
+        child_waiter(self.stop.clone())
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
     pub fn cancelled(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    pub fn wait_with(&self, control: std::os::fd::RawFd) -> R<()> {
+        use std::os::fd::AsRawFd;
+        let mut fds = [self.exited.as_raw_fd(), control].map(|fd| nix::libc::pollfd {
+            fd,
+            events: nix::libc::POLLIN,
+            revents: 0,
+        });
+        // SAFETY: both descriptors remain open and both entries are writable until poll returns.
+        let ready = unsafe { nix::libc::poll(fds.as_mut_ptr(), fds.len() as _, 50) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error.into());
+            }
+        }
+        if fds[0].revents & nix::libc::POLLIN != 0 {
+            self.wait()?;
+        }
+        Ok(())
     }
 
     pub fn wait(&self) -> R<()> {
@@ -64,11 +104,20 @@ pub fn interrupts() -> R<Interrupts> {
     for signal in [SIGINT, SIGTERM, SIGHUP] {
         signal_hook::flag::register(signal, flag.clone())?;
     }
+    child_waiter(flag)
+}
+
+fn child_waiter(stop: Arc<AtomicBool>) -> R<Interrupts> {
     // Wake immediately on child exit, and periodically check for stop requests from other clients.
     let (exited, notify) = UnixStream::pair()?;
     exited.set_read_timeout(Some(Duration::from_millis(50)))?;
-    signal_hook::low_level::pipe::register(signal_hook::consts::SIGCHLD, notify)?;
-    Ok(Interrupts { stop: flag, exited })
+    let child_handler =
+        signal_hook::low_level::pipe::register(signal_hook::consts::SIGCHLD, notify)?;
+    Ok(Interrupts {
+        stop,
+        exited,
+        child_handler,
+    })
 }
 
 #[derive(Debug, PartialEq)]
@@ -93,6 +142,7 @@ pub enum Mode {
     Run {
         port: Option<u16>,
         incremental: bool,
+        workers: Option<u8>,
     },
 }
 
@@ -103,15 +153,21 @@ struct Plan {
 }
 
 impl Plan {
-    fn repeat(&mut self, count: u8) -> R<()> {
+    fn configure_workflow(&mut self, variant: workflow::Variant) -> R<()> {
         let Task::Workflow(workflow) = &mut self.task else {
-            return Err("--repeat requires a v1 workflow".into());
+            return Err("Expected a v1 workflow for this option".into());
         };
-        workflow.repetitions = Some(count);
-        self.definition = format!(
-            "node (workflow v1, {count} sequential workers running {})",
-            workflow::ENTRY
-        );
+        workflow.variant = Some(variant);
+        self.definition = match variant {
+            workflow::Variant::Repeat(count) => format!(
+                "node (workflow v1, {count} sequential workers running {})",
+                workflow::ENTRY
+            ),
+            workflow::Variant::Workers(count) => format!(
+                "NATIVEBUILD_WORKERS={count} node {} (workflow v1)",
+                workflow::ENTRY
+            ),
+        };
         Ok(())
     }
 
@@ -125,8 +181,11 @@ impl Plan {
 }
 
 fn tasks(root: &Path, project: &Path) -> R<BTreeMap<String, Plan>> {
+    manifest_tasks(root, project, &detect::manifest(root)?)
+}
+
+fn manifest_tasks(root: &Path, project: &Path, manifest: &Value) -> R<BTreeMap<String, Plan>> {
     let mut tasks = BTreeMap::new();
-    let manifest = detect::manifest(root)?;
     if manifest["nativebuild"].get("workflow").is_some() {
         let workflow = workflow::Plan::read(root, project)?;
         tasks.insert(
@@ -139,7 +198,7 @@ fn tasks(root: &Path, project: &Path) -> R<BTreeMap<String, Plan>> {
         );
         return Ok(tasks);
     }
-    let installs = detect::install_tasks(root)?;
+    let installs = detect::installs(manifest)?;
     let mut add = |name: String, command: String, task: Task| {
         let install = installs.contains(&name);
         let definition = if matches!(task, Task::Fast(_)) {
@@ -161,8 +220,8 @@ fn tasks(root: &Path, project: &Path) -> R<BTreeMap<String, Plan>> {
             },
         );
     };
-    let scripts = detect::scripts(root)?;
-    if let Some(profile) = Profile::read(root)? {
+    let scripts = detect::definitions(manifest)?;
+    if let Some(profile) = Profile::from_manifest(manifest)? {
         let enabled = |name: &str| installs.iter().any(|v| v == name);
         if enabled("fast") {
             add(
@@ -191,7 +250,7 @@ fn tasks(root: &Path, project: &Path) -> R<BTreeMap<String, Plan>> {
             add(name, command, task);
         }
     }
-    if detect::sqlite_enabled(root, &manifest)? {
+    if detect::sqlite_enabled(root, manifest)? {
         for name in ["preview", "journey", "verify"] {
             add(
                 name.into(),
@@ -263,7 +322,9 @@ impl Task {
     ) -> R<(Command, Option<Cache>)> {
         let (port, incremental) = match mode {
             Mode::Benchmark | Mode::Repeat(_) => (None, false),
-            Mode::Run { port, incremental } => (port, incremental),
+            Mode::Run {
+                port, incremental, ..
+            } => (port, incremental),
         };
         if port.is_some() && !matches!(self, Self::Sqlite(_)) {
             return Err("--port requires a SQLite task".into());
@@ -272,8 +333,10 @@ impl Task {
             return Err("--incremental requires tsc --noEmit".into());
         }
         let mut cache = None;
-        let node =
-            detect::tool("node", project).ok_or("Missing trusted Node executable on PATH")?;
+        let node = match self {
+            Self::App(job) => job.node.clone(),
+            _ => detect::tool("node", project).ok_or("Missing trusted Node executable on PATH")?,
+        };
         let mut cmd = node_command(&node, work);
         match self {
             Self::Syntax(path) => {
@@ -312,7 +375,6 @@ impl Task {
                 if check.fast {
                     cmd = node_command(&check.compiler, work);
                 }
-                check.configure(&mut cmd, work)?;
             }
             Self::App(_) | Self::Fast(_) => {}
             Self::Full(_) => {
@@ -320,11 +382,15 @@ impl Task {
             }
             Self::Workflow(plan) => {
                 cmd.env(scheduler::WORKFLOW_CHILD, "1");
-                if plan.repetitions.is_some() {
-                    cmd.args(["--input-type=module", "--eval", workflow::REPEAT]);
-                } else {
-                    cmd.arg(workflow::ENTRY);
-                }
+                match plan.variant {
+                    Some(workflow::Variant::Repeat(_)) => {
+                        cmd.args(["--input-type=module", "--eval", workflow::REPEAT])
+                    }
+                    Some(workflow::Variant::Workers(count)) => cmd
+                        .arg(workflow::ENTRY)
+                        .env("NATIVEBUILD_WORKERS", count.to_string()),
+                    None => cmd.arg(workflow::ENTRY),
+                };
             }
             Self::Integration => {
                 cmd.arg("integration.mjs");
@@ -366,9 +432,27 @@ fn approval(project: &str, source: &str, task: &str, plan: &Plan) -> R<String> {
 }
 
 fn next_profile(root: &Path) -> R<Option<bool>> {
-    let heap = next::supported(&detect::scripts(root)?);
+    next_profile_for(&detect::manifest(root)?)
+}
+
+fn generated_app(root: &Path, name: &str) -> R<bool> {
+    let manifest = detect::manifest(root)?;
+    Ok(next_profile_for(&manifest)?.is_some()
+        && !manifest_tasks(root, root, &manifest)?.contains_key(name))
+}
+
+fn snapshot_next(snapshot: &Snapshot, root: &Path) -> R<(next::Check, next::Packages)> {
+    // Always resolve the approved inputs from the copy, independently of discovery.
+    let source = snapshot.path();
+    let manifest = detect::manifest(source)?;
+    let heap = next_profile_for(&manifest)?.ok_or("Next script changed. Inspect again.")?;
+    next::Check::resolve(source, root, heap, || Ok(manifest))
+}
+
+fn next_profile_for(manifest: &Value) -> R<Option<bool>> {
+    let heap = next::supported(&detect::definitions(manifest)?);
     if heap.is_some()
-        && detect::install_tasks(root)?
+        && detect::installs(manifest)?
             .iter()
             .any(|task| matches!(task.as_str(), "typecheck" | "typecheck-fast"))
     {
@@ -393,19 +477,20 @@ fn next_plan(check: next::Check) -> Plan {
     }
 }
 
-pub fn inspect(root: &Path, repeat: Option<u8>) -> R<Value> {
-    let mut report = detect::inspect(root)?;
+pub fn inspect(root: &Path, variant: Option<workflow::Variant>) -> R<Value> {
+    let manifest = detect::manifest(root)?;
+    let mut report = detect::inspect(root, &manifest)?;
     let project = workspace::project_id(root)?;
-    let mut plans = tasks(root, root)?;
-    if let Some(count) = repeat {
+    let mut plans = manifest_tasks(root, root, &manifest)?;
+    if let Some(variant) = variant {
         plans
             .get_mut("verify")
-            .ok_or("--repeat requires a v1 workflow")?
-            .repeat(count)?;
+            .ok_or("Expected a v1 workflow for this option")?
+            .configure_workflow(variant)?;
     }
     let mut ordinary = None;
     let mut application = None;
-    let hash = if let Some(heap) = next_profile(root)? {
+    let hash = if let Some(heap) = next_profile_for(&manifest)? {
         // Other tasks must retain their own, full snapshot and approval.
         if !plans.is_empty() {
             match workspace::source_hash(root) {
@@ -416,21 +501,33 @@ pub fn inspect(root: &Path, repeat: Option<u8>) -> R<Value> {
                 }
             }
         }
-        match next::Check::project(root, root, heap) {
-            Ok(check) => {
-                let jobs = app::jobs(root, &check)?;
+        match next::Check::resolve(root, root, heap, || Ok(manifest)) {
+            Ok((check, packages)) => {
+                // Hash only after the first eligible job, while the remaining
+                // tools are resolved. Job discovery errors still take precedence.
+                let hashes = || workspace::app_hashes(root).map_err(|e| e.to_string());
+                let (discovery, early) = thread::scope(|scope| {
+                    let mut worker = None;
+                    let plans = app::jobs(root, &check, packages, || {
+                        worker = thread::Builder::new().spawn_scoped(scope, hashes).ok();
+                    })
+                    // The native compiler lookup is independent of both source hashes.
+                    .map(|jobs| (jobs, check.fast(root)));
+                    (plans, worker.and_then(|worker| worker.join().ok()))
+                });
+                let (jobs, fast) = discovery?;
                 if !jobs.is_empty() {
-                    match workspace::app_hashes(root) {
+                    match early.unwrap_or_else(hashes) {
                         Ok(hashes) => {
                             application = Some(hashes);
                             for (name, job) in jobs {
                                 plans.entry(name).or_insert_with(|| app_plan(job));
                             }
                         }
-                        Err(e) => report["app_unavailable"] = json!(e.to_string()),
+                        Err(e) => report["app_unavailable"] = json!(e),
                     }
                 }
-                match check.fast(root) {
+                match fast {
                     Ok(fast) => {
                         plans.insert("typecheck-fast".into(), next_plan(fast));
                     }
@@ -473,6 +570,18 @@ pub fn inspect(root: &Path, repeat: Option<u8>) -> R<Value> {
         if let Task::App(job) = &plan.task {
             entries[&name]["application"] = json!(true);
             entries[&name]["database"] = json!(job.database());
+            if job.in_place() {
+                entries[&name]["in_place"] = json!(true);
+            }
+            if job.test_compile_cache() {
+                entries[&name]["node_compile_cache"] = json!(true);
+            }
+            if job.test_compile_cache_threads() {
+                entries[&name]["pool"] = json!("threads");
+            }
+            if job.native_imports() {
+                entries[&name]["native_imports"] = json!(true);
+            }
         }
     }
     if entries.get("integration").is_some() {
@@ -498,12 +607,50 @@ pub struct Prepared {
     task: Task,
 }
 
-fn stop_group(child: &mut std::process::Child) -> R<()> {
+#[cfg(target_os = "macos")]
+fn exited_leader_alone(group: Pid) -> bool {
+    use nix::libc;
+    let pid = group.as_raw();
+    // SAFETY: Darwin's siginfo_t accepts all-zero fields. WNOHANG may leave it untouched.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: info remains writable until waitid returns. WNOWAIT preserves the leader.
+    let result = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) };
+    if result != 0 || info.si_pid != pid {
+        return false;
+    }
+
+    let mut members: [libc::pid_t; 2] = [0; 2];
+    // SAFETY: the buffer holds two PIDs and its size is passed in bytes.
+    let count = unsafe {
+        libc::proc_listpgrppids(
+            pid,
+            members.as_mut_ptr().cast(),
+            std::mem::size_of_val(&members) as libc::c_int,
+        )
+    };
+    count == 1 && members[0] == pid
+}
+
+pub(crate) fn stop_group(child: &mut std::process::Child) -> R<()> {
     let _cleanup = trace::enter(Phase::Cleanup);
     // Keep the leader unreaped until escalation so the group ID cannot be reused.
     let group = Pid::from_raw(child.id() as i32);
     let _ = killpg(group, Signal::SIGTERM);
-    thread::sleep(Duration::from_millis(300));
+    let grace = Duration::from_millis(300);
+    #[cfg(target_os = "macos")]
+    {
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline && !exited_leader_alone(group) {
+            thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(10)),
+            );
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    thread::sleep(grace);
     let _ = killpg(group, Signal::SIGKILL);
     child.wait()?;
 
@@ -511,7 +658,10 @@ fn stop_group(child: &mut std::process::Child) -> R<()> {
     wait_for_group_exit(|| killpg(group, None), Duration::from_secs(2))
 }
 
-fn wait_for_group_exit(mut probe: impl FnMut() -> nix::Result<()>, timeout: Duration) -> R<()> {
+pub(crate) fn wait_for_group_exit(
+    mut probe: impl FnMut() -> nix::Result<()>,
+    timeout: Duration,
+) -> R<()> {
     let deadline = Instant::now() + timeout;
     loop {
         match probe() {
@@ -531,6 +681,8 @@ fn wait_for_group_exit(mut probe: impl FnMut() -> nix::Result<()>, timeout: Dura
 
 enum Approval<'a> {
     Digest(&'a str),
+    Session(&'a str),
+    Isolated(&'a str, &'a str, &'a workspace::TestWorkspace),
     Watching(&'a str),
 }
 
@@ -554,15 +706,26 @@ pub(crate) fn uses_tsc(root: &Path, name: &str) -> R<bool> {
 
 fn requirements(name: &str, application: bool, broad: bool) -> Class {
     match name {
-        "full" | "verify" | "verify-threads" => Class::Full,
+        "full" | "verify" | "verify-threads" | "verify-in-place" | app::PREFLIGHT_TASK => {
+            Class::Full
+        }
         "build"
         | "build-reuse"
+        | "build-reuse-compiler"
+        | "build-in-place"
         | "integration"
         | "integration-threads"
         | "journey"
         | "test-affected"
+        | "test-files"
+        | "test-in-place"
+        | "test-in-place-compile-cache"
+        | "test-in-place-compile-cache-threads"
+        | app::FILES_IN_PLACE_TASK
+        | app::NATIVE_IMPORTS_TASK
         | "test-threads"
-        | "lint" => Class::Heavy,
+        | "lint"
+        | "knip" => Class::Heavy,
         "test" if application => Class::Heavy,
         "fast" if broad => Class::Heavy,
         _ => Class::Light,
@@ -605,14 +768,26 @@ pub(crate) fn admit(
                 }
             ) || matches!(
                 name,
-                "typecheck" | "typecheck-fast" | "verify" | "verify-threads"
+                "typecheck"
+                    | "typecheck-fast"
+                    | "verify"
+                    | "verify-threads"
+                    | "verify-in-place"
+                    | app::PREFLIGHT_TASK
             ) {
                 claims.exclusive("compiler", workspace::project_id(root)?);
             }
             if matches!(
                 name,
-                "integration" | "integration-threads" | "verify" | "verify-threads" | "journey"
+                "integration"
+                    | "integration-threads"
+                    | "verify"
+                    | "verify-threads"
+                    | "verify-in-place"
+                    | "journey"
             ) {
+                // An abandoned server can still hold the reservation that this task needs.
+                postgres::sweep();
                 claims.exclusive("database", workspace::project_id(root)?);
             }
             Ok(claims)
@@ -622,20 +797,25 @@ pub(crate) fn admit(
 }
 
 impl Prepared {
-    pub fn new(root: &Path, name: &str, token: &str, mode: Mode) -> R<Self> {
-        Self::prepare(root, name, Approval::Digest(token), mode)
+    pub fn new(root: &Path, name: &str, token: &str, mode: Mode, admission: &Admission) -> R<Self> {
+        Self::prepare(root, name, Approval::Digest(token), mode, admission)
     }
 
-    fn prepare(root: &Path, name: &str, grant: Approval, mode: Mode) -> R<Self> {
+    fn prepare(
+        root: &Path,
+        name: &str,
+        grant: Approval,
+        mode: Mode,
+        admission: &Admission,
+    ) -> R<Self> {
         let _prepare = trace::enter(Phase::Prepare);
         let project = workspace::project_id(root)?;
         let started = Instant::now();
+        let mut source_reused = None;
         let (snapshot, mut plan) =
             if matches!(name, "typecheck" | "typecheck-fast") && next_profile(root)?.is_some() {
                 let snapshot = Snapshot::next(root)?;
-                let heap =
-                    next_profile(snapshot.path())?.ok_or("Next script changed. Inspect again.")?;
-                let check = next::Check::project(snapshot.path(), root, heap)?;
+                let (check, _) = snapshot_next(&snapshot, root)?;
                 let plan = next_plan(if name == "typecheck-fast" {
                     check.fast(root)?
                 } else {
@@ -646,28 +826,53 @@ impl Prepared {
                 name,
                 "test"
                     | "test-affected"
+                    | "test-files"
+                    | "test-in-place"
+                    | "test-in-place-compile-cache"
+                    | "test-in-place-compile-cache-threads"
+                    | app::FILES_IN_PLACE_TASK
+                    | app::NATIVE_IMPORTS_TASK
                     | "test-threads"
                     | "lint"
+                    | "knip"
                     | "integration"
                     | "integration-threads"
                     | "build"
                     | "build-reuse"
+                    | "build-reuse-compiler"
+                    | "build-in-place"
                     | "verify"
                     | "verify-threads"
-            ) && next_profile(root)?.is_some()
-                && !tasks(root, root)?.contains_key(name)
+                    | "verify-in-place"
+                    | app::PREFLIGHT_TASK
+            ) && generated_app(root, name)?
             {
-                let snapshot = if matches!(name, "build" | "build-reuse") {
-                    Snapshot::build(root)?
-                } else {
-                    Snapshot::app(root)?
+                let snapshot = match name {
+                    "build" | "build-reuse" | "build-reuse-compiler" => Snapshot::build(root)?,
+                    app::PREFLIGHT_TASK if cfg!(target_os = "macos") => Snapshot::preflight(root)?,
+                    "verify-in-place" => {
+                        Snapshot::verification(root, matches!(grant, Approval::Session(_)))?
+                    }
+                    "test-in-place"
+                    | "test-in-place-compile-cache"
+                    | "test-in-place-compile-cache-threads"
+                    | app::FILES_IN_PLACE_TASK
+                    | app::NATIVE_IMPORTS_TASK => {
+                        Snapshot::live_test(root, matches!(grant, Approval::Session(_)))?
+                    }
+                    _ => match grant {
+                        Approval::Isolated(_, reviewed, slot)
+                            if matches!(name, "test" | "test-files") =>
+                        {
+                            let (copy, reused) = slot.snapshot(root, reviewed)?;
+                            source_reused = Some(reused);
+                            copy
+                        }
+                        _ => Snapshot::app(root)?,
+                    },
                 };
-                let heap =
-                    next_profile(snapshot.path())?.ok_or("Next script changed. Inspect again.")?;
-                let check = next::Check::project(snapshot.path(), root, heap)?;
-                let job = app::jobs(snapshot.path(), &check)?
-                    .remove(name)
-                    .ok_or("Unsupported app task. Inspect again.")?;
+                let (check, packages) = snapshot_next(&snapshot, root)?;
+                let job = app::job(snapshot.path(), &check, packages, name)?;
                 (snapshot, app_plan(job))
             } else {
                 let snapshot = Snapshot::create(root)?;
@@ -676,15 +881,24 @@ impl Prepared {
                     .ok_or("Unsupported task. Inspect again to see eligible commands.")?;
                 (snapshot, plan)
             };
-        if let Mode::Repeat(count) = mode {
-            plan.repeat(count)?;
+        match mode {
+            Mode::Repeat(count) => plan.configure_workflow(workflow::Variant::Repeat(count))?,
+            Mode::Run {
+                workers: Some(count),
+                ..
+            } if matches!(plan.task, Task::Workflow(_)) => {
+                plan.configure_workflow(workflow::Variant::Workers(count))?;
+            }
+            _ => (),
         }
         let benchmark = matches!(mode, Mode::Benchmark);
         if benchmark && !plan.benchmarkable() {
             return Err("Benchmarks allow syntax and type checks without installation only".into());
         }
         let allowed = match grant {
-            Approval::Digest(token) => approval(&project, snapshot.hash(), name, &plan)? == token,
+            Approval::Digest(token) | Approval::Session(token) | Approval::Isolated(token, ..) => {
+                approval(&project, snapshot.hash(), name, &plan)? == token
+            }
             Approval::Watching(key) => {
                 plan.watchable() && watch_key(root, &project, snapshot.path(), &plan.task)? == key
             }
@@ -706,11 +920,21 @@ impl Prepared {
             details = json!({"workflow_repetitions_requested":count, "workflow_repetitions":0});
         }
         if let Task::Next(check) = &task {
+            check.configure(&mut command, snapshot.path(), admission.legacy())?;
             details = json!({"prepare_ms": started.elapsed().as_millis(), "next":check.next_version,
                 "typescript":check.version, "native":check.fast, "incremental_restored":cache.as_ref().is_some_and(Cache::restored)});
         }
-        if matches!(task, Task::App(_)) {
+        if let Task::App(job) = &task {
             details = json!({"application":true,"prepare_ms":started.elapsed().as_millis()});
+            if let Some(hit) = source_reused {
+                details["source_reused"] = json!(hit);
+            }
+            if job.in_place() {
+                details["in_place"] = json!(true);
+            }
+            if job.test_compile_cache() {
+                details["node_compile_cache"] = json!(true);
+            }
         }
         if benchmark {
             command.stdout(Stdio::null()).stderr(Stdio::null());
@@ -735,6 +959,16 @@ impl Prepared {
         interrupted: &Interrupts,
         stop: impl Fn() -> R<bool>,
         admission: &mut Admission,
+    ) -> R<Option<ExitStatus>> {
+        self.execute_with_session(interrupted, stop, admission, None)
+    }
+
+    fn execute_with_session(
+        &mut self,
+        interrupted: &Interrupts,
+        stop: impl Fn() -> R<bool>,
+        admission: &mut Admission,
+        session: Option<&session::Live>,
     ) -> R<Option<ExitStatus>> {
         let cancelled = || -> R<bool> { Ok(interrupted.stop.load(Ordering::Relaxed) || stop()?) };
         if cancelled()? {
@@ -806,7 +1040,7 @@ impl Prepared {
                 {
                     return Err("Workflow Node executable changed after approval".into());
                 }
-                if let Some(count) = plan.repetitions {
+                if let Some(workflow::Variant::Repeat(count)) = plan.variant {
                     return admission.scope(|| {
                         plan.repeat(
                             count,
@@ -832,17 +1066,44 @@ impl Prepared {
                 return Ok(status);
             }
             Task::App(job) => {
+                let share_typescript = session.is_some_and(session::Live::share_typescript);
+                let verify_pool =
+                    session.map_or(app::VerifyPool::Stock, session::Live::verify_pool);
+                let (session, compiler, isolated) = match session {
+                    Some(session::Live::Test(active)) => (Some(active), None, None),
+                    Some(session::Live::Compiler(_, active)) => (None, Some(active), None),
+                    Some(session::Live::Isolated { workspace, .. }) => {
+                        (None, None, Some(&workspace.modules))
+                    }
+                    None => (None, None, None),
+                };
                 let mut run = app::Run {
                     project: &self.root,
                     project_id: &self.project,
-                    source_hash: self.snapshot.hash(),
+                    snapshot: &self.snapshot,
+                    allow_compiler_pool: admission.legacy(),
+                    share_typescript,
+                    verify_pool,
+                    session,
+                    isolated,
                     work,
                     workers: self.workers,
                     changed: &self.changed,
                     details: &mut self.details,
                     build: &mut self.build,
                 };
-                let status = admission.scope(|| run.execute(job, cancelled, execute));
+                let status = admission.scope(|| {
+                    if job.preflight() {
+                        run.preflight(job, interrupted, admission, compiler, cancelled)
+                    } else {
+                        run.execute(
+                            job,
+                            cancelled,
+                            execute,
+                            compiler.map(|host| (host, interrupted)),
+                        )
+                    }
+                });
                 if cancelled()? {
                     return Ok(None);
                 }
@@ -948,6 +1209,13 @@ pub(crate) fn supervise(
     supervise_with(command, cancelled, || interrupted.wait())
 }
 
+pub(crate) fn spawn_child(command: &mut Command) -> R<std::process::Child> {
+    crate::core::lease::inherit(command)?;
+    let child = command.spawn()?;
+    trace::child_started();
+    Ok(child)
+}
+
 pub(crate) fn supervise_with(
     command: &mut Command,
     cancelled: impl Fn() -> R<bool>,
@@ -956,9 +1224,7 @@ pub(crate) fn supervise_with(
     if cancelled()? {
         return Ok(None);
     }
-    crate::core::lease::inherit(command)?;
-    let mut child = command.spawn()?;
-    trace::child_started();
+    let mut child = spawn_child(command)?;
     loop {
         let poll = cancelled();
         if !matches!(poll, Ok(false)) {
@@ -1037,6 +1303,7 @@ impl<'a> WatchJob<'a> {
             mode: Mode::Run {
                 port: None,
                 incremental,
+                workers: None,
             },
             token: token.to_owned(),
         })
@@ -1065,7 +1332,7 @@ impl<'a> WatchJob<'a> {
                 .map_or(Approval::Digest(&self.token), |active| {
                     Approval::Watching(&active.key)
                 });
-            let mut check = Prepared::prepare(&self.root, self.name, grant, self.mode)?;
+            let mut check = Prepared::prepare(&self.root, self.name, grant, self.mode, &admission)?;
             let active = match &mut session {
                 Some(active) => active,
                 None => {
@@ -1105,6 +1372,7 @@ impl<'a> WatchJob<'a> {
                 Some(&attempt),
                 &mut admission,
                 None,
+                None,
             )?;
             drop(admission);
             let superseded = attempt.superseded();
@@ -1135,7 +1403,6 @@ pub fn run(
     token: &str,
     mode: Mode,
     changed: Vec<String>,
-    workers: Option<u8>,
     options: &scheduler::Options,
 ) -> R<u8> {
     let interrupted = interrupts()?;
@@ -1143,10 +1410,33 @@ pub fn run(
     else {
         return Ok(130);
     };
-    let mut task = Prepared::new(root, name, token, mode)?;
+    let prepare = || Prepared::new(root, name, token, mode, &admission);
+    let mut task = if admission.legacy()
+        && matches!(
+            name,
+            "test-in-place"
+                | "test-in-place-compile-cache"
+                | "test-in-place-compile-cache-threads"
+                | app::FILES_IN_PLACE_TASK
+                | app::NATIVE_IMPORTS_TASK
+        ) {
+        thread::scope(|_scope| {
+            // Warm the SQLite library only. Admission still opens the database after approval.
+            #[cfg(target_os = "macos")]
+            let _ =
+                thread::Builder::new().spawn_scoped(_scope, crate::timeline::Timeline::initialize);
+            prepare()
+        })
+    } else {
+        prepare()
+    }?;
+    let workers = match mode {
+        Mode::Run { workers, .. } => workers,
+        _ => None,
+    };
     if let Task::App(job) = &task.task {
-        if job.affected() == changed.is_empty() {
-            return Err("Supply --changed paths only for test-affected".into());
+        if job.takes_paths() == changed.is_empty() {
+            return Err("Expected paths only for test-affected or a test-files task".into());
         }
         if workers.is_some() && !job.tests() {
             return Err("--workers requires a test task".into());
@@ -1156,13 +1446,23 @@ pub fn run(
         if !changed.is_empty() && !matches!(task.task, Task::Fast(_)) {
             return Err("--changed requires fast or test-affected".into());
         }
-        if workers.is_some() && !matches!(task.task, Task::Fast(_) | Task::Full(_)) {
+        if workers.is_some()
+            && !matches!(task.task, Task::Fast(_) | Task::Full(_) | Task::Workflow(_))
+        {
             return Err("--workers requires a test task".into());
         }
         task.workers = workers.unwrap_or(1);
     }
     task.changed = changed;
-    record(task, name, &interrupted, None, &mut admission, workers)
+    record(
+        task,
+        name,
+        &interrupted,
+        None,
+        &mut admission,
+        workers,
+        None,
+    )
 }
 
 fn record(
@@ -1172,6 +1472,7 @@ fn record(
     watch: Option<&crate::watch::Attempt<'_>>,
     admission: &mut Admission,
     requested_workers: Option<u8>,
+    session: Option<&session::Live>,
 ) -> R<u8> {
     let class = requirements(
         name,
@@ -1179,13 +1480,17 @@ fn record(
         work.changed.is_empty(),
     );
     let workers = match &work.task {
-        Task::Fast(_) | Task::Full(_) => Some(work.workers),
+        Task::Fast(_) | Task::Full(_) | Task::Workflow(_) => Some(work.workers),
         Task::App(job) if job.tests() => Some(work.workers),
-        Task::Workflow(_) => Some(1),
         _ => None,
     };
     admission.validate(class, workers)?;
-    if !admission.legacy() && matches!(name, "verify" | "verify-threads") {
+    if !admission.legacy()
+        && matches!(
+            name,
+            "verify" | "verify-threads" | "verify-in-place" | app::PREFLIGHT_TASK
+        )
+    {
         match &work.task {
             Task::App(job) => admission.bind_workflow(&job.stage_names(), &mut work.details)?,
             Task::Workflow(_) => admission.bind_workflow(
@@ -1203,6 +1508,13 @@ fn record(
         work.details["requested_workers"] = json!(requested_workers);
         work.details["effective_workers"] = json!(workers);
     }
+    // Pin the private parent before any project code runs.
+    let retain = match session {
+        Some(session::Live::Isolated { workspace, .. }) => {
+            Some((workspace, std::fs::File::open(work.snapshot.path())?))
+        }
+        _ => None,
+    };
     let (db, id) = admission.start(&work.project, work.snapshot.hash(), name, &mut work.details)?;
     let start = Instant::now();
     let mut published = None;
@@ -1217,7 +1529,7 @@ fn record(
         };
         // A superseded incremental check must not replace the compiler cache.
         let watch_cache = watch.and_then(|_| work.cache.take());
-        let result = work.execute(interrupted, stop, admission);
+        let result = work.execute_with_session(interrupted, stop, admission, session);
         let exit = if let Some(attempt) = watch {
             let exit = attempt.outcome(result)?;
             if interrupted.cancelled() || db.stop_requested(id)? {
@@ -1242,15 +1554,24 @@ fn record(
             && exit.is_some_and(|e| e.success())
         {
             let _publish = trace::enter(Phase::Publish);
+            let publish_start = (trace::enabled() && session.is_some()).then(Instant::now);
             let cancelled = || -> R<bool> {
                 Ok(interrupted.stop.load(Ordering::Relaxed) || db.stop_requested(id)?)
             };
             let artifact = match &work.build {
                 Some(build) => build.publish_checked(id, |staged| {
+                    if let Task::App(job) = &work.task {
+                        job.check_checkout(&work.root, &work.snapshot)?;
+                    }
+                    if let Some(session::Live::Compiler(_, active)) = session {
+                        active.guard.check(&work.root)?;
+                    }
                     if name == "build-reuse" {
                         work.details["artifact_digest"] =
                             json!(crate::node::tree_hash::digest(staged, &cancelled)?);
                     }
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    build.verify_compiler()?;
                     if cancelled()? {
                         return Err("Build publication cancelled".into());
                     }
@@ -1259,6 +1580,9 @@ fn record(
                 None => crate::production::publish(work.snapshot.path(), id, cancelled),
             };
             if let Ok(path) = &artifact {
+                if let Some(started) = publish_start {
+                    work.details["publication_ns"] = json!(started.elapsed().as_nanos());
+                }
                 published = Some(path.clone());
             }
             if cancelled()? {
@@ -1279,25 +1603,52 @@ fn record(
         ),
         Err(_) => ("failed", None),
     };
+    if status != "passed" && matches!(work.task, Task::App(_)) {
+        // A stop or publication error can follow a successful test stage.
+        if let Some(details) = work.details.as_object_mut() {
+            details.remove("test_timings_ns");
+            details.remove("vitest_timings_ns");
+            details.remove("next_compiler_timings_ns");
+            details.remove("publication_ns");
+            if status != "failed" || code.is_none() {
+                details.remove("failed_typecheck_timings_ns");
+                details.remove("compiler_start_mach_ticks");
+            }
+        }
+    }
     admission.record_wait(&mut work.details);
-    let event = db.finish(
-        id,
-        status,
-        code,
-        start.elapsed().as_millis() as u64,
-        &work.details,
-    )?;
+    let elapsed = start.elapsed().as_millis() as u64;
+    let _cleanup;
+    let snapshot;
+    let event = if let (Task::Workflow(_), Admission::Reserved(active)) = (&work.task, admission) {
+        // The workflow has collected its evidence. Dispose of the snapshot
+        // before another owner can acquire the same claim.
+        _cleanup = trace::enter(Phase::Cleanup);
+        work.snapshot.cleanup_workflow();
+        active.finish_workflow(id, status, code, elapsed, &work.details)?
+    } else {
+        let event = db.finish(id, status, code, elapsed, &work.details)?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if event["status"] == "passed" {
+            if let Some(build) = &mut work.build {
+                build.retain_compiler();
+            }
+        }
+        // Ordinary snapshots drop after the last event. Application cleanup
+        // joins its workers before that event.
+        _cleanup = trace::enter(Phase::Cleanup);
+        snapshot = work.snapshot;
+        if let Some((workspace, parent)) = retain.filter(|_| event["status"] == "passed") {
+            workspace.park(snapshot, parent);
+        } else if matches!(work.task, Task::App(_)) {
+            snapshot.cleanup();
+        }
+        event
+    };
     if event["stop_requested"] == true {
         if let Some(attempt) = watch {
             attempt.stopped();
         }
-    }
-    // Ordinary snapshots drop after the last event. Application cleanup joins
-    // its workers before that event. Include both in the same measured phase.
-    let _cleanup = trace::enter(Phase::Cleanup);
-    let snapshot = work.snapshot;
-    if matches!(work.task, Task::App(_)) {
-        snapshot.cleanup();
     }
     if let Some(path) = published {
         if event["status"] == "passed" {
@@ -1305,6 +1656,10 @@ fn record(
         } else {
             std::fs::remove_dir_all(path)?;
         }
+    }
+    if session.is_some() {
+        // The next client command may arrive as soon as it sees the terminal event.
+        drop(work.build.take());
     }
     let _output = trace::enter(Phase::Other);
     writeln!(io::stdout(), "{event}")?;
@@ -1319,6 +1674,47 @@ fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cancellation_probe_preserves_the_exited_leader() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = Pid::from_raw(child.id() as i32);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !exited_leader_alone(group) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let alone = exited_leader_alone(group);
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+        assert!(alone);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cancellation_leaves_grace_for_a_term_resistant_descendant() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; /bin/sleep 10 >&- & echo $!"])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut ready)
+            .unwrap();
+        let start = Instant::now();
+        stop_group(&mut child).unwrap();
+        assert!(!ready.is_empty());
+        assert!(start.elapsed() >= Duration::from_millis(300));
+    }
+
     #[test]
     fn cancellation_requires_confirmed_group_exit() {
         let mut probes = [Err(Errno::EPERM), Ok(()), Err(Errno::ESRCH)].into_iter();
@@ -1367,9 +1763,18 @@ mod requirements_tests {
             "test",
             "test-threads",
             "test-affected",
+            "test-files",
+            "test-in-place",
+            "test-in-place-compile-cache",
+            "test-in-place-compile-cache-threads",
+            app::FILES_IN_PLACE_TASK,
+            app::NATIVE_IMPORTS_TASK,
             "lint",
+            "knip",
             "build",
             "build-reuse",
+            "build-reuse-compiler",
+            "build-in-place",
             "integration",
             "integration-threads",
             "journey",
@@ -1377,7 +1782,7 @@ mod requirements_tests {
         ] {
             assert_eq!(requirements(name, true, true), Class::Heavy, "{name}");
         }
-        for name in ["verify", "verify-threads", "full"] {
+        for name in ["verify", "verify-threads", "verify-in-place", "full"] {
             assert_eq!(requirements(name, true, true), Class::Full, "{name}");
         }
     }

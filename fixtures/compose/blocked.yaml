@@ -1,0 +1,14 @@
+services:
+  web:
+    privileged: true
+    network_mode: host
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    build:
+      context: https://example.invalid/build.git
+      ssh: [default]
+  db:
+    restart: always
+networks:
+  external_net:
+    external: true

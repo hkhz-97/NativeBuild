@@ -12,7 +12,7 @@ pub struct Selection {
     pub broad: bool,
 }
 
-fn safe(path: &str) -> bool {
+pub(crate) fn safe(path: &str) -> bool {
     path.split('/').all(|part| {
         !matches!(part, "" | "." | "..")
             && !part.starts_with('-')
@@ -21,7 +21,7 @@ fn safe(path: &str) -> bool {
     })
 }
 
-fn source_stem(path: &str) -> Option<&str> {
+pub(crate) fn source_stem(path: &str) -> Option<&str> {
     let (stem, ext) = path.rsplit_once('.')?;
     matches!(
         ext,
@@ -30,7 +30,7 @@ fn source_stem(path: &str) -> Option<&str> {
     .then_some(stem)
 }
 
-fn shared(path: &str) -> bool {
+pub(crate) fn shared(path: &str) -> bool {
     path.to_ascii_lowercase()
         .split(['/', '.', '-', '_'])
         .any(|s| {
@@ -54,7 +54,7 @@ fn shared(path: &str) -> bool {
 
 // Treat only a single literal argument as a known dynamic import. Strings
 // concatenated with runtime values still bypass Vite's static dependency graph.
-fn computed(code: &str) -> bool {
+pub(crate) fn computed(code: &str) -> bool {
     ["import", "require"].iter().any(|token| {
         code.match_indices(token).any(|(i, _)| {
             let rest = code[i + token.len()..].trim_start();

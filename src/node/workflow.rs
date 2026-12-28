@@ -70,10 +70,16 @@ struct Report {
     output_sha256: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Variant {
+    Repeat(u8),
+    Workers(u8),
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Plan {
     pub node_identity: String,
-    pub repetitions: Option<u8>,
+    pub variant: Option<Variant>,
     expected: Report,
 }
 
@@ -180,16 +186,20 @@ impl Plan {
             detect::tool("node", project).ok_or("Missing trusted Node executable on PATH")?;
         Ok(Self {
             node_identity: incremental::tool_identity(&[&node])?,
-            repetitions: None,
+            variant: None,
             expected,
         })
     }
 
     pub fn describe(&self) -> Value {
         let mut description = json!({"entry":ENTRY,"node_identity":self.node_identity,"expected_result":self.expected});
-        if let Some(count) = self.repetitions {
-            description["repetitions"] = json!(count);
-            description["runner_sha256"] = json!(format!("{:x}", Sha256::digest(REPEAT)));
+        match self.variant {
+            Some(Variant::Repeat(count)) => {
+                description["repetitions"] = json!(count);
+                description["runner_sha256"] = json!(format!("{:x}", Sha256::digest(REPEAT)));
+            }
+            Some(Variant::Workers(count)) => description["workers"] = json!(count),
+            None => (),
         }
         description
     }

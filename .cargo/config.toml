@@ -1,0 +1,5 @@
+# Tests fork child processes, and a child briefly holds a copy of every open file
+# lock. With parallel tests, about one unit run in ten then saw a released lock as
+# taken. Set RUST_TEST_THREADS yourself to override this.
+[env]
+RUST_TEST_THREADS = "1"

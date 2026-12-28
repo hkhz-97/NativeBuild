@@ -1,0 +1,14 @@
+# Supply two trusted local ARM64 layouts and export their manifest digests.
+services:
+  api:
+    image: "example/api@${NB_API_DIGEST:?set the API manifest digest}"
+    pull_policy: never
+  web:
+    image: "example/web@${NB_WEB_DIGEST:?set the web manifest digest}"
+    pull_policy: never
+    depends_on:
+      api:
+        condition: service_healthy
+networks:
+  default:
+    internal: true

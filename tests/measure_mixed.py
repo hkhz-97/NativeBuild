@@ -154,7 +154,9 @@ def run(binary, home, slots, inputs, plan):
                      capture, env, timeout=90, interval=INTERVAL)
     require(result["returncode"] == 0 and result["samples"], "Launcher failed or missing samples")
     wall_ms, codes = json.loads(result["stdout"])
-    require(codes == [0, 0, 0], f"CLI exit codes {codes}")
+    if any(codes):
+        errors = [(capture / f"{i}.err").read_text().strip().splitlines()[-1:] for i in range(3)]
+        raise InvalidTrial(f"CLI exit codes {codes}: {errors}")
     require(0 < wall_ms <= result["wall_ms"], "Invalid CLI wall clock")
 
     windows, runs = [], set()

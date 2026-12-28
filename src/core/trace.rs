@@ -17,7 +17,9 @@ pub enum Phase {
 
 struct Trace {
     phase: Phase,
+    start: Instant,
     last: Instant,
+    test_window: Option<(Instant, Instant)>,
     nanos: [u128; 7],
     children: u64,
 }
@@ -26,7 +28,9 @@ impl Trace {
     fn new(now: Instant) -> Self {
         Self {
             phase: Phase::Other,
+            start: now,
             last: now,
+            test_window: None,
             nanos: [0; 7],
             children: 0,
         }
@@ -38,11 +42,12 @@ impl Trace {
         std::mem::replace(&mut self.phase, phase)
     }
 
-    fn report(mut self, now: Instant) -> Value {
+    fn report(mut self, now: Instant) -> (Value, Option<Value>) {
         self.switch(Phase::Other, now);
         let ns = |phase: Phase| self.nanos[phase as usize];
-        json!({
-            "total_ns": self.nanos.iter().sum::<u128>(),
+        let total = self.nanos.iter().sum::<u128>();
+        let report = json!({
+            "total_ns": total,
             "prepare_ns": ns(Phase::Prepare),
             "admission_ns": ns(Phase::Admission),
             "wait_ns": ns(Phase::Wait),
@@ -51,7 +56,15 @@ impl Trace {
             "cleanup_ns": ns(Phase::Cleanup),
             "other_ns": ns(Phase::Other),
             "children": self.children,
-        })
+        });
+        let window = self.test_window.and_then(|(start, end)| {
+            let before = start.duration_since(self.start).as_nanos();
+            let vitest = end.duration_since(start).as_nanos();
+            // Derive the remainder from the exclusive clocks to avoid rounding drift.
+            let after = total.checked_sub(before + vitest)?;
+            Some(json!({"before_ns": before, "vitest_ns": vitest, "after_ns": after}))
+        });
+        (report, window)
     }
 }
 
@@ -65,11 +78,27 @@ pub fn start() {
     }
 }
 
+pub fn enabled() -> bool {
+    TRACE.with_borrow(Option::is_some)
+}
+
 pub fn finish() {
     if let Some(trace) = TRACE.take() {
-        let report = trace.report(Instant::now());
-        let _ = writeln!(io::stderr().lock(), "\nnativebuild.scheduler.v1 {report}");
+        let (report, window) = trace.report(Instant::now());
+        let mut stderr = io::stderr().lock();
+        let _ = writeln!(stderr, "\nnativebuild.scheduler.v1 {report}");
+        if let Some(window) = window {
+            let _ = writeln!(stderr, "nativebuild-test-window {window}");
+        }
     }
+}
+
+pub fn test_window(start: Instant, end: Instant) {
+    TRACE.with_borrow_mut(|current| {
+        if let Some(trace) = current {
+            trace.test_window = Some((start, end));
+        }
+    });
 }
 
 pub fn child_started() {
@@ -119,7 +148,8 @@ mod tests {
         }
         trace.switch(execute, at(12));
         trace.switch(other, at(15));
-        let report = trace.report(at(17));
+        let (report, window) = trace.report(at(17));
+        assert!(window.is_none());
         assert_eq!(report["total_ns"], 17);
         assert_eq!(report["other_ns"], 4);
         assert_eq!(report["execute_ns"], 4);
@@ -133,7 +163,7 @@ mod tests {
         let mut trace = Trace::new(now);
         trace.switch(Phase::Prepare, now);
         assert_eq!(
-            trace.report(now),
+            trace.report(now).0,
             json!({"total_ns":0,"prepare_ns":0,"admission_ns":0,"wait_ns":0,
                 "execute_ns":0,"publish_ns":0,"cleanup_ns":0,"other_ns":0,"children":0})
         );

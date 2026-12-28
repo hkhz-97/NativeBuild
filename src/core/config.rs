@@ -7,20 +7,27 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MAX_BYTES: u64 = 64 * 1024;
 pub(super) const PRIORITIES: &[&str] = &["background", "low", "normal", "high"];
 
 fn base_task(name: &str) -> Option<&str> {
     Some(match name {
-        "test-affected" | "test-threads" => "test",
+        "test-affected"
+        | "test-files"
+        | "test-threads"
+        | "test-in-place"
+        | "test-in-place-compile-cache"
+        | "test-in-place-compile-cache-threads"
+        | crate::node::app::FILES_IN_PLACE_TASK
+        | crate::node::app::NATIVE_IMPORTS_TASK => "test",
         "integration-threads" => "integration",
-        "verify-threads" => "verify",
-        "build-reuse" => "build",
+        "verify-threads" | "verify-in-place" | crate::node::app::PREFLIGHT_TASK => "verify",
+        "build-reuse" | "build-reuse-compiler" | "build-in-place" => "build",
         "typecheck-fast" => "typecheck",
         "build" | "check" | "typecheck" | "test" | "fast" | "full" | "integration" | "verify"
-        | "preview" | "journey" | "lint" | "image" => name,
+        | "preview" | "journey" | "lint" | "knip" | "image" => name,
         _ => return None,
     })
 }
@@ -375,6 +382,10 @@ pub fn resolve(
 }
 
 pub fn execution(home: &Path, root: &Path, task: &str) -> R<Option<Value>> {
+    Ok(execution_at(home, root, task)?.map(|(_, policy)| policy))
+}
+
+pub(super) fn execution_at(home: &Path, root: &Path, task: &str) -> R<Option<(PathBuf, Value)>> {
     let path = home.join("config.json");
     // The compatibility path must work without creating any scheduler state.
     if let Err(e) = path.symlink_metadata() {
@@ -389,7 +400,10 @@ pub fn execution(home: &Path, root: &Path, task: &str) -> R<Option<Value>> {
         .map_err(|e| format!("{}: {e}", path.display()))?;
     match file.0["scheduler"].get("enabled") {
         None | Some(Value::Bool(false)) => Ok(None),
-        Some(Value::Bool(true)) => settings(home, &root, task, None, None, file).map(Some),
+        Some(Value::Bool(true)) => {
+            let policy = settings(home, &root, task, None, None, file)?;
+            Ok(Some((root, policy)))
+        }
         _ => Err("scheduler.enabled must be a boolean".into()),
     }
 }
@@ -444,6 +458,13 @@ fn settings(
         }
     }
     if base == "verify" {
+        if task == crate::node::app::PREFLIGHT_TASK {
+            request["preflight_overlap"] = json!(super::workflow::preflight_overlap(
+                &raw["tasks"],
+                &scheduler,
+                &project
+            ));
+        }
         super::workflow::Verification::preview(root, task)?.reserve(
             &raw["tasks"],
             &mut request,
@@ -484,11 +505,74 @@ mod tests {
         let project = tempfile::tempdir()?;
         let home = project.path().join("unused");
         let v = resolve(&home, project.path(), "build", None, None)?;
+        let local = resolve(&home, project.path(), "build-in-place", None, None)?;
+        assert_eq!(local["task"]["base"], "build");
+        let fresh = resolve(&home, project.path(), "build-reuse-compiler", None, None)?;
+        assert_eq!(fresh["task"]["base"], "build");
         assert_eq!(v["scheduler"]["strategy"], "static");
         assert_eq!(v["scheduler"]["max_heavy"], 1);
         assert_eq!(v["sources"]["scheduler.max_heavy"], "default");
         assert!(v["project_revision"].is_null());
         assert!(!home.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_reserves_only_independent_lanes_within_the_caps() -> R<()> {
+        let home = tempfile::tempdir()?;
+        let root = tempfile::tempdir()?;
+        let machine = home.path().join("config.json");
+        let project = root.path().join("nativebuild.json");
+        let get = |workers| {
+            resolve(
+                home.path(),
+                root.path(),
+                crate::node::app::PREFLIGHT_TASK,
+                None,
+                workers,
+            )
+        };
+        let mut policy = json!({"tasks":{
+            "verify":{"exclusive":["parent"],"max_workers":3},
+            "lint":{"exclusive":["shared"],"estimated_memory_mib":850},
+            "typecheck":{"exclusive":["types"],"estimated_memory_mib":300},
+            "test":{"exclusive":["shared"],"estimated_memory_mib":900,"max_workers":2},
+            "build":{"exclusive":["unused"]}
+        }});
+        fs::write(&project, policy.to_string())?;
+        assert_eq!(get(None)?["task"]["preflight_overlap"], false);
+        fs::write(&machine, r#"{"scheduler":{"enabled":true}}"#)?;
+        let task = &get(Some(2))?["task"];
+        assert_eq!(task["base"], "verify");
+        assert_eq!(
+            task["workflow_stages"],
+            json!(["lint", "typecheck", "test"])
+        );
+        assert_eq!(task["exclusive"], json!(["parent", "shared", "types"]));
+        assert_eq!(task["preflight_overlap"], true);
+        assert_eq!(task["stage_memory_mib"], 1200);
+        assert_eq!(task["max_workers"], 2);
+        assert!(get(Some(3)).is_err());
+        for stage in ["lint", "test"] {
+            policy["tasks"][stage]["exclusive"] = json!(["types"]);
+            fs::write(&project, policy.to_string())?;
+            assert_eq!(get(None)?["task"]["preflight_overlap"], false);
+            policy["tasks"][stage]["exclusive"] = json!(["shared"]);
+        }
+        policy["scheduler"] = json!({"max_concurrent":1});
+        fs::write(&project, policy.to_string())?;
+        assert_eq!(get(None)?["task"]["preflight_overlap"], false);
+        policy.as_object_mut().unwrap().remove("scheduler");
+        fs::write(&project, policy.to_string())?;
+        for limits in [
+            json!({"enabled":true,"max_concurrent":1}),
+            json!({"enabled":true,"strategy":"adaptive"}),
+        ] {
+            fs::write(&machine, json!({"scheduler":limits}).to_string())?;
+            let task = &get(None)?["task"];
+            assert_eq!(task["preflight_overlap"], false);
+            assert_eq!(task["stage_memory_mib"], 900);
+        }
         Ok(())
     }
 
@@ -504,7 +588,7 @@ mod tests {
         )?;
         fs::write(
             &project,
-            r#"{"scheduler":{"max_concurrent":1},"tasks":{"test":{"max_workers":2,"priority":"high","exclusive":["db"]}}}"#,
+            r#"{"scheduler":{"max_concurrent":1},"tasks":{"test":{"max_workers":2,"priority":"high","exclusive":["db"]},"knip":{"exclusive":["analysis"]}}}"#,
         )?;
         let get =
             |task, priority, workers| resolve(home.path(), root.path(), task, priority, workers);
@@ -515,8 +599,24 @@ mod tests {
         assert_eq!(first["project"]["max_heavy"], 1);
         assert_eq!(first["project"]["max_full_checks"], 1);
         assert_eq!(first["scheduler"]["max_full_checks"], 2);
-        assert!(get("test-affected", None, Some(3)).is_err());
+        for name in [
+            "test-affected",
+            "test-files",
+            "test-in-place",
+            "test-in-place-compile-cache",
+            "test-in-place-compile-cache-threads",
+            crate::node::app::FILES_IN_PLACE_TASK,
+            crate::node::app::NATIVE_IMPORTS_TASK,
+        ] {
+            assert!(get(name, None, Some(3)).is_err());
+            let variant = get(name, None, Some(2))?;
+            for key in ["priority", "max_workers", "exclusive", "base"] {
+                assert_eq!(variant["task"][key], first["task"][key]);
+            }
+        }
         assert!(get("build", None, Some(1)).is_err());
+        assert_eq!(get("knip", None, None)?["task"]["exclusive"][0], "analysis");
+        assert!(get("knip", None, Some(1)).is_err());
         assert!(get("test", None, Some(0)).is_err());
         assert!(get("other", None, None).is_err());
         let next = get("test", Some("low"), Some(1))?;
@@ -590,6 +690,24 @@ mod tests {
             ("priority", r#"{"lint":{"priority":"high"}}"#),
             ("exclusive", r#"{"test":{"exclusive":["db","db"]}}"#),
             ("test-threads", r#"{"test-threads":{"max_workers":3}}"#),
+            ("test-files", r#"{"test-files":{"max_workers":3}}"#),
+            ("test-in-place", r#"{"test-in-place":{"max_workers":3}}"#),
+            (
+                "test-in-place-compile-cache",
+                r#"{"test-in-place-compile-cache":{"max_workers":3}}"#,
+            ),
+            (
+                "test-in-place-compile-cache-threads",
+                r#"{"test-in-place-compile-cache-threads":{"max_workers":3}}"#,
+            ),
+            (
+                crate::node::app::FILES_IN_PLACE_TASK,
+                r#"{"test-files-in-place-compile-cache-threads":{"max_workers":3}}"#,
+            ),
+            (
+                crate::node::app::NATIVE_IMPORTS_TASK,
+                r#"{"test-in-place-compile-cache-threads-native-imports":{"max_workers":3}}"#,
+            ),
             (
                 "max_workers",
                 r#"{"test":{"max_workers":2,"max_workers":3}}"#,

@@ -83,7 +83,7 @@ def cancel_and_drain(binary, physical_mib):
         configure(q, strategy="adaptive", memory=dict(reserve_mib=physical_mib - 100),
                   queue=dict(default_timeout_seconds=1))
         denied = subprocess.run(light_check(q), env=q.env, capture_output=True, timeout=5)
-        if (denied.returncode == 0 or denied.stdout or b"queue timeout" not in denied.stderr
+        if (denied.returncode != 1 or denied.stdout or b"queue timeout (memory_reserve)" not in denied.stderr
                 or history(q, q.root / "probe") or q.requests()):
             raise RuntimeError("The light check bypassed the reserve or left a run behind")
     print("PASS memory reserve, cancellation without preparation and policy changes after drain")

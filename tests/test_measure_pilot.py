@@ -1,7 +1,9 @@
 import copy
+from pathlib import Path
+import tempfile
 import unittest
 
-from measure_pilot import check_proof, check_job, expected_proof
+from measure_pilot import Trial, check_proof, expected_proof
 
 
 class PilotTests(unittest.TestCase):
@@ -23,11 +25,9 @@ class PilotTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_proof(altered, self.proof)
 
-    def test_external_queue_cannot_fall_back_to_direct(self):
-        job = dict(command="node workflow.mjs", state="passed", exitCode=0, lane="ci",
-                   createdAt=10, startedAt=14, finishedAt=15)
-        self.assertEqual(check_job(job), 4)
-        for error in (dict(startedAt=None), dict(finishedAt=13), dict(command="npm test"),
-                      dict(state="cancelled"), dict(exitCode=1), dict(lane="other")):
-            with self.assertRaises(ValueError):
-                check_job({**job, **error})
+    def test_reference_runs_node_directly(self):
+        with tempfile.TemporaryDirectory() as work:
+            trial = Trial(Path(work), Path("unused"), "node")
+            self.assertEqual(trial.command(), (["node", "workflow.mjs"], None))
+            self.assertFalse(trial.scheduled)
+            self.assertFalse(trial.native)

@@ -5,6 +5,7 @@ import re
 import tarfile
 from contextlib import ExitStack
 from pathlib import PurePosixPath
+from typing import NamedTuple
 
 MIB = 1 << 20
 PG = "node_modules/@embedded-postgres/linux-arm64/native/bin/"
@@ -12,13 +13,29 @@ FONT = "node_modules/dejavu-fonts-ttf/ttf/DejaVuSans.ttf"
 POSTGRES = ("pricing/price.mjs", "pricing/invoice.mjs", "migrations/001_sales.sql",
             "shared.mjs", "total.mjs", "stage.mjs", "integration.mjs", "smoke.mjs")
 WEB = ("app.js", "web.mjs", "smoke.mjs", "cover.svg")
+# Regenerate with a clean npm ci and node build.mjs in fixtures/sqlite-web.
+BUNDLE_INPUTS = {
+    "shelf.js": "2ac232acba5816fb5d0555d40d9bff33dd6185fd02b6251ba9428064e6cd2515",
+    "package-lock.json": "d246a51db4d2e8e73b55a07d009852cd0dc12b636e196cd360ec40d0f65c5c0a",
+}
+BUNDLE_SHA256 = "e2c3610fd77264b2da086b84c05026ea15017753a391311813a60f1d6c462008"
 
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def assets(stream, files, remaining):
+class Asset(NamedTuple):
+    uid: int
+    gid: int
+    mode: int
+    data: bytes
+
+    def fingerprint(self):
+        return self.uid, self.gid, self.mode, sha(self.data)
+
+
+def assets(stream, files, directories, entries, remaining):
     # A fixture has no deletions under /app. Do not silently accept an obscured asset.
     with tarfile.open(fileobj=stream, mode="r|*") as archive:
         for i, member in enumerate(archive):
@@ -32,35 +49,41 @@ def assets(stream, files, remaining):
                 raise ValueError("Unsupported fixture asset removal")
             if not path.parts or path.parts[0] != "app":
                 continue
-            name = "/".join(path.parts[1:])
+            name = str(path.relative_to("app"))
             bits = member.mode >> (6 if member.uid == 1000 else 3 if member.gid == 1000 else 0)
             if name == ".nativebuild" and name in files:
                 if not member.issym() or member.linkname != "/data":
                     raise ValueError("Expected /app/.nativebuild to link to /data")
-                files[name] = b"/data"
+                data = b"/data"
             elif name in files:
                 if not member.isfile() or not 0 < member.size <= 32 * MIB:
                     raise ValueError(f"Expected regular fixture asset {name}")
                 required = 5 if name.startswith(PG) else 4
                 if bits & required != required:
                     raise ValueError(f"Fixture user cannot access {name}")
-                files[name] = archive.extractfile(member).read()
-            elif not name or any(k.startswith(name + "/") for k in files):
+                data = archive.extractfile(member).read()
+            elif name in directories:
                 if not member.isdir() or not bits & 1:
                     raise ValueError("Expected a searchable fixture directory")
+                data = b""
+            else:
+                continue
+            entries[name] = Asset(member.uid, member.gid, member.mode, data)
         return remaining - archive.offset
 
 
 def inspect_fixture(layout, source, expected_digest):
-    """Match the active OCI manifest, launch settings and selected runtime file bytes."""
+    """Match the active OCI manifest, launch settings, file bytes and access metadata."""
     web = source.name == "sqlite-web"
     if not web and source.name != "postgres-suite":
         raise ValueError("Unknown image fixture")
     copied = WEB if web else POSTGRES
     generated = ("shelf.js", "index.html") if web else (FONT, PG + "postgres", PG + "initdb", PG + "pg_ctl")
-    files = dict.fromkeys(copied + generated)
+    files = set(copied + generated)
     if not web:
-        files[".nativebuild"] = None
+        files.add(".nativebuild")
+    directories = {str(parent) for name in files for parent in PurePosixPath(name).parents}
+    entries = {}
     with ExitStack() as stack:
         outer = None if layout.is_dir() else stack.enter_context(tarfile.open(layout, "r:"))
 
@@ -109,22 +132,25 @@ def inspect_fixture(layout, source, expected_digest):
         remaining = 1024 * MIB
         for layer in doc["layers"]:
             with blob(layer) as stream:
-                remaining = assets(stream, files, remaining)
-    if not all(files.values()):
-        raise ValueError("Missing fixture assets")
+                remaining = assets(stream, files, directories, entries, remaining)
+    if entries.keys() != files | directories:
+        raise ValueError("Missing fixture assets or directory metadata")
     for name in copied:
         path = "runtime/smoke.mjs" if not web and name == "smoke.mjs" else name
-        if files[name] != (source / path).read_bytes():
+        if entries[name].data != (source / path).read_bytes():
             raise ValueError(f"Stale fixture output {name}")
     if web:
-        url = f"/assets/shelf.{sha(files['shelf.js'])[:12]}.js".encode()
-        if (b"addEventListener" not in files["shelf.js"]
-                or files["index.html"] != (source / "index.html").read_bytes().replace(b"{{bundle}}", url)):
+        if any(sha((source / name).read_bytes()) != expected for name, expected in BUNDLE_INPUTS.items()):
+            raise ValueError("SQLite web bundle inputs changed. Refresh the independent reference.")
+        url = f"/assets/shelf.{BUNDLE_SHA256[:12]}.js".encode()
+        if (sha(entries["shelf.js"].data) != BUNDLE_SHA256
+                or entries["index.html"].data != (source / "index.html").read_bytes().replace(b"{{bundle}}", url)):
             raise ValueError("Incorrect SQLite web bundle")
     else:
         for name in generated[1:]:
-            if files[name][:6] != b"\x7fELF\x02\x01" or files[name][18:20] != b"\xb7\x00":
+            data = entries[name].data
+            if data[:6] != b"\x7fELF\x02\x01" or data[18:20] != b"\xb7\x00":
                 raise ValueError("Expected an ARM64 Postgres executable")
-        if not files[FONT].startswith(b"\x00\x01\x00\x00") or env.get("DISABLE_SYSTEM_FONTS_LOAD") != "1":
+        if not entries[FONT].data.startswith(b"\x00\x01\x00\x00") or env.get("DISABLE_SYSTEM_FONTS_LOAD") != "1":
             raise ValueError("Incorrect invoice font setup")
-    return sha(json.dumps([runtime, {k: sha(v) for k, v in files.items()}], sort_keys=True).encode())
+    return sha(json.dumps([runtime, {k: v.fingerprint() for k, v in entries.items()}], sort_keys=True).encode())

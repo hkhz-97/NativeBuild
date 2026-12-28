@@ -97,6 +97,32 @@ fn rejected(root: &Path, cmd: &mut Command, why: &str) {
     assert!(!root.join("result").exists());
 }
 
+fn apple_calls(root: &Path, saved: bool) -> String {
+    let calls = fs::read_to_string(root.join("called")).unwrap();
+    let mut lines = calls.lines();
+    let tag = lines
+        .next()
+        .unwrap()
+        .strip_prefix("build --platform linux/arm64 --progress plain --tag ")
+        .unwrap()
+        .strip_suffix(" --target runtime --pull --no-cache context")
+        .unwrap();
+    let nonce = tag.strip_prefix("localhost/nativebuild:").unwrap();
+    assert_eq!(nonce.len(), 32);
+    assert!(nonce
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    if saved {
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("image save --platform linux/arm64 --output image.tar {tag}")
+        );
+    }
+    assert_eq!(lines.next().unwrap(), format!("image delete --force {tag}"));
+    assert!(lines.next().is_none());
+    tag.to_owned()
+}
+
 #[test]
 fn no_execution_on_inspection_or_changed_approval() {
     let temp = tempdir().unwrap();
@@ -198,11 +224,7 @@ echo partial >image.tar"#,
         .starts_with(".tmp")));
 }
 
-#[test]
-fn only_publish_verified_worker_output() {
-    let temp = tempdir().unwrap();
-    let root = temp.path();
-    fixture(root);
+fn sample_image(root: &Path) -> Output {
     fs::create_dir(root.join("scratch")).unwrap();
     fs::write(
         root.join("scratch/Dockerfile"),
@@ -216,6 +238,18 @@ fn only_publish_verified_worker_output() {
         .output()
         .unwrap();
     assert!(sample.status.success());
+    let mut archive = tar::Builder::new(fs::File::create(root.join("sample.tar")).unwrap());
+    archive.append_dir_all(".", root.join("export")).unwrap();
+    archive.finish().unwrap();
+    sample
+}
+
+#[test]
+fn only_publish_verified_worker_output() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    fixture(root);
+    let sample = sample_image(root);
     let timing = |output: &Output| -> Value {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let line = stderr
@@ -246,7 +280,12 @@ fn only_publish_verified_worker_output() {
             .arg(approve(root, "buildkit")),
         "metadata",
     );
-    worker(root, "container", &body);
+    fs::remove_file(root.join("called")).unwrap();
+    worker(
+        root,
+        "container",
+        r#"if [ "$1" = image ] && [ "$2" = save ]; then cp "$HOME/sample.tar" image.tar; fi"#,
+    );
     let out = route(root, "build", "apple")
         .env("NATIVEBUILD_MEASURE_SCHEDULER", "1")
         .arg("--approve")
@@ -261,11 +300,10 @@ fn only_publish_verified_worker_output() {
     let delegated = timing(&out);
     assert!(delegated["admission_ns"].as_u64().unwrap() > 0);
     assert_eq!(delegated["wait_ns"], 0);
-    assert_eq!(delegated["children"], 1);
+    assert_eq!(delegated["children"], 3);
     assert!(delegated["cleanup_ns"].as_u64().unwrap() > 0);
     assert_eq!(String::from_utf8(out.stdout).unwrap(), digest);
-    let args = fs::read_to_string(root.join("called")).unwrap();
-    assert!(args.contains("--target runtime --pull --no-cache"));
+    apple_calls(root, true);
     let info = json(
         cli(root)
             .args(["verify-image", "result", "linux/arm64"])
@@ -278,6 +316,109 @@ fn only_publish_verified_worker_output() {
         .status()
         .unwrap()
         .success());
+}
+
+#[test]
+fn apple_rejects_stale_incomplete_and_failed_exports() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    fixture(root);
+    sample_image(root);
+    let mut tags = std::collections::HashSet::new();
+    let export = r#"cp "$HOME/sample.tar" image.tar"#;
+    for (build, save, delete, error) in [
+        ("exit 7", "", ":", "No fallback"),
+        (export, "", ":", "before save"),
+        (":", ":", ":", "no regular OCI archive"),
+        (":", "echo partial >image.tar", ":", "archive"),
+        (
+            ":",
+            r#"cp "$HOME/sample.tar" image.tar; exit 7"#,
+            ":",
+            "No fallback",
+        ),
+        (":", export, "exit 7", "cleanup"),
+    ] {
+        worker(
+            root,
+            "container",
+            &format!(
+                r#"case "$1 $2" in
+    "build --platform") {build} ;;
+    "image save") {save} ;;
+    "image delete") {delete} ;;
+    *) exit 99 ;;
+esac"#
+            ),
+        );
+        rejected(
+            root,
+            route(root, "build", "apple")
+                .arg("--approve")
+                .arg(approve(root, "apple")),
+            error,
+        );
+        assert!(tags.insert(apple_calls(root, !save.is_empty())));
+        fs::remove_file(root.join("called")).unwrap();
+    }
+}
+
+#[test]
+fn apple_never_runs_a_replaced_cli_for_save_or_cleanup() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    fixture(root);
+    worker(
+        root,
+        "container",
+        r#"cp "$0" "$HOME/replacement"
+mv "$HOME/replacement" "$0""#,
+    );
+    rejected(
+        root,
+        route(root, "build", "apple")
+            .arg("--approve")
+            .arg(approve(root, "apple")),
+        "Worker changed",
+    );
+    let calls = fs::read_to_string(root.join("called")).unwrap();
+    assert_eq!(calls.lines().count(), 1);
+    assert!(calls.starts_with("build "));
+}
+
+#[test]
+fn apple_cancellation_still_deletes_its_tag() {
+    use nix::sys::signal::{kill, Signal};
+    for phase in ["build", "save"] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fixture(root);
+        worker(
+            root,
+            "container",
+            &format!(
+                r#"if [ "$1" = {phase} ] || [ "$2" = {phase} ]; then
+    touch "$HOME/waiting"
+    exec sleep 30
+fi"#
+            ),
+        );
+        let mut job = route(root, "build", "apple")
+            .arg("--approve")
+            .arg(approve(root, "apple"))
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !root.join("waiting").exists() {
+            assert!(job.try_wait().unwrap().is_none() && Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        kill(nix::unistd::Pid::from_raw(job.id() as i32), Signal::SIGTERM).unwrap();
+        assert!(!job.wait().unwrap().success());
+        assert!(Instant::now() < deadline);
+        assert!(!root.join("result").exists());
+        apple_calls(root, phase == "save");
+    }
 }
 
 #[test]
@@ -504,11 +645,27 @@ fn offline_inventory_review_binds_the_project_tool_and_configuration() {
 
 #[test]
 fn apple_approval_binds_user_home_without_binding_unrelated_writes() {
+    use sha2::{Digest, Sha256};
     let dir = tempdir().unwrap();
     let root = dir.path();
     fixture(root);
     worker(root, "container", "exit 1");
     let digest = approve(root, "apple");
+    let mut old = json(route(root, "explain", "apple").output().unwrap());
+    let identity = old["worker_identity"].as_object_mut().unwrap();
+    assert_eq!(
+        identity.remove("export_method").unwrap(),
+        "apple-tag-save-v1"
+    );
+    old["approval"] = Value::Null;
+    let old_digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&old).unwrap()));
+    rejected(
+        root,
+        route(root, "build", "apple")
+            .arg("--approve")
+            .arg(old_digest),
+        "approval",
+    );
     let other = root.join("other");
     fs::create_dir(&other).unwrap();
     assert_eq!(approve(root, "apple"), digest);
@@ -521,6 +678,59 @@ fn apple_approval_binds_user_home_without_binding_unrelated_writes() {
         "approval",
     );
     assert!(!root.join("called").exists());
+}
+
+#[test]
+fn buildkit_scopes_both_local_inputs_to_the_approved_snapshot() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    fixture(root);
+    let _socket = UnixListener::bind(root.join("worker.sock")).unwrap();
+    worker(
+        root,
+        "buildctl",
+        &format!("cp source-policy.json '{}/policy'\nexit 7", root.display()),
+    );
+    let build = || {
+        let approval = approve(root, "buildkit");
+        rejected(
+            root,
+            route(root, "build", "buildkit")
+                .arg("--approve")
+                .arg(&approval),
+            "No fallback",
+        );
+        let calls = fs::read_to_string(root.join("called")).unwrap();
+        let command = calls.lines().last().unwrap();
+        assert!(command.contains("--source-policy-file source-policy.json "));
+        assert!(!command.contains("--local context="));
+        assert!(!command.contains("--local dockerfile="));
+        let policy: Value =
+            serde_json::from_slice(&fs::read(root.join("policy")).unwrap()).unwrap();
+        let mut rules = vec![];
+        for local in ["context", "dockerfile"] {
+            let key = format!("nb-{local}-{}", &approval[..32]);
+            assert!(
+                command.contains(&format!("--local {key}=context ")),
+                "{command}"
+            );
+            rules.push(serde_json::json!({"action":"CONVERT",
+                "selector":{"identifier":format!("local://{local}")},
+                "updates":{"identifier":format!("local://{key}")}}));
+        }
+        assert_eq!(policy, serde_json::json!({"rules":rules}));
+        approval
+    };
+    let first = build();
+    assert_eq!(build(), first);
+    let asset = root.join("project/asset");
+    let modified = asset.metadata().unwrap().modified().unwrap();
+    fs::write(&asset, "world").unwrap();
+    fs::File::open(&asset)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_ne!(build(), first);
 }
 
 #[test]

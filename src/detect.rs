@@ -40,7 +40,7 @@ pub fn manifest(root: &Path) -> R<Value> {
     Ok(package)
 }
 
-fn definitions(package: &Value) -> R<BTreeMap<String, String>> {
+pub(crate) fn definitions(package: &Value) -> R<BTreeMap<String, String>> {
     match package.get("scripts") {
         None => Ok(BTreeMap::new()),
         Some(s) => Ok(serde_json::from_value(s.clone())
@@ -53,7 +53,10 @@ pub fn scripts(root: &Path) -> R<BTreeMap<String, String>> {
 }
 
 pub fn install_tasks(root: &Path) -> R<Vec<String>> {
-    let package = manifest(root)?;
+    installs(&manifest(root)?)
+}
+
+pub(crate) fn installs(package: &Value) -> R<Vec<String>> {
     match package["nativebuild"].get("install") {
         None => Ok(Vec::new()),
         Some(list) => Ok(serde_json::from_value(list.clone())
@@ -88,9 +91,8 @@ fn ci_files(root: &Path) -> R<Vec<String>> {
     Ok(files)
 }
 
-pub fn inspect(root: &Path) -> R<Value> {
-    let p = manifest(root)?;
-    let names = definitions(&p)?.into_keys().collect::<Vec<_>>();
+pub fn inspect(root: &Path, p: &Value) -> R<Value> {
+    let names = definitions(p)?.into_keys().collect::<Vec<_>>();
     let mut locks = vec![];
     for file in [
         "bun.lock",
@@ -134,13 +136,16 @@ pub fn inspect(root: &Path) -> R<Value> {
 
 // PATH is supplied by the caller. Never resolve a tool relative to the project.
 pub fn tool(name: &str, root: &Path) -> Option<PathBuf> {
+    tool_for_canonical_project(name, &root.canonicalize().ok()?)
+}
+
+pub(crate) fn tool_for_canonical_project(name: &str, project: &Path) -> Option<PathBuf> {
     if !matches!(
         name,
         "node" | "npm" | "tsc" | "buildctl" | "docker" | "container"
     ) {
         return None;
     }
-    let project = root.canonicalize().ok()?;
     env::split_paths(&env::var_os("PATH")?)
         .filter(|dir| dir.is_absolute())
         .find_map(|dir| {
@@ -149,13 +154,13 @@ pub fn tool(name: &str, root: &Path) -> Option<PathBuf> {
                 return None;
             }
             let path = candidate.canonicalize().ok()?;
-            if path.starts_with(&project) {
+            if path.starts_with(project) {
                 return None;
             }
             // A project-owned symlink can point to an external tool directory.
             if dir
                 .ancestors()
-                .any(|a| a.canonicalize().as_ref().ok() == Some(&project))
+                .any(|a| a.canonicalize().as_deref().ok() == Some(project))
             {
                 return None;
             }
@@ -232,7 +237,7 @@ fn status(actual: Option<&str>, expected: Option<&str>) -> &'static str {
 }
 
 pub fn doctor(root: &Path) -> R<Value> {
-    let project = inspect(root)?;
+    let project = inspect(root, &manifest(root)?)?;
     let mut tools = vec![];
     let mut ok = true;
     let scripts = scripts(root)?;

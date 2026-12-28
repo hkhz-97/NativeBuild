@@ -68,7 +68,7 @@ pub fn status(home: &Path, project: &Path) -> R<Value> {
     let config = config::resolve(home, project, "build", None, None)?;
     let policy = &config["scheduler"];
     let plan = Plan::for_task(&config, false, false)?;
-    let (paused, queued, used, reserved) = if let Some(mut db) = existing(home)? {
+    let (paused, queued, used, mut reserved, active) = if let Some(mut db) = existing(home)? {
         let tx = db.transaction()?;
         // Early schema 3 clients have no budget columns.
         let schema = tx.prepare("SELECT * FROM scheduler_tasks LIMIT 0")?;
@@ -81,10 +81,11 @@ pub fn status(home: &Path, project: &Path) -> R<Value> {
         };
         let (used, reserved) = tx.query_row(
             &format!(
-                "SELECT count(*),coalesce(sum(heavy),0),coalesce(sum(full_check),0),{budgets}
+                "SELECT count(*)+coalesce(sum(instr(resources,?1)>0),0),
+                      coalesce(sum(heavy),0),coalesce(sum(full_check),0),{budgets}
                       FROM scheduler_tasks WHERE status IN ('admitted','running','quarantined')"
             ),
-            [],
+            [super::EXTRA_SLOT_KEY_PREFIX],
             |row| {
                 Ok((
                     super::Slots {
@@ -104,10 +105,21 @@ pub fn status(home: &Path, project: &Path) -> R<Value> {
             [],
             |row| row.get::<_, u64>(0),
         )?;
-        (super::paused(&tx)?, queued, used, reserved)
+        // Read both sets of claims in one snapshot. A running service keeps
+        // its resource budget after releasing its startup slot.
+        let active = super::service::active(&tx)?;
+        (
+            super::paused(&tx)?,
+            queued,
+            used,
+            reserved,
+            (active.report(), active.demand()),
+        )
     } else {
-        (false, 0, super::Slots::default(), super::Demand::default())
+        Default::default()
     };
+    let (services, service_demand) = active;
+    reserved.add(service_demand);
     let busy = lock_busy(home)?;
     let concurrent = policy["max_concurrent"].as_u64().unwrap();
     let heavy = policy["max_heavy"].as_u64().unwrap();
@@ -130,7 +142,15 @@ pub fn status(home: &Path, project: &Path) -> R<Value> {
             p.memory_limit.saturating_sub(reserved.memory_mib)
         ));
     }
-    Ok(json!({
+    if !services.is_empty() {
+        summary.push_str(&format!(
+            "\nService reservations total {} millicores and {} MiB ({} active).",
+            service_demand.millicores,
+            service_demand.memory_mib,
+            services.len()
+        ));
+    }
+    let mut report = json!({
         "schema_version":1,"summary":summary,"enabled":enabled,"strategy":strategy,
         "paused":paused,"legacy_lock_busy":busy,"queued":queued,
         "slots":{"concurrent":slots(concurrent, used.total), "heavy":slots(heavy, used.heavy), "full":slots(full, used.full)},
@@ -138,7 +158,11 @@ pub fn status(home: &Path, project: &Path) -> R<Value> {
             "cpu_millicores":budget(plan.map(|p| p.settings.cpu_limit),reserved.millicores),
             "memory_mib":budget(plan.map(|p| p.memory_limit),reserved.memory_mib)
         }
-    }))
+    });
+    if !services.is_empty() {
+        report["services"] = Value::Array(services);
+    }
+    Ok(report)
 }
 
 // Compare the same ordering and adaptive settings as Permit::attempt.
@@ -262,13 +286,13 @@ fn explanation(reason: &str) -> &'static str {
     match reason {
         "rechecking" => "Admission resumed. Waiting for the owner to recheck capacity.",
         "paused" => "Scheduler admission is paused.",
-        "global_limit" => "All concurrent slots are occupied.",
+        "global_limit" => "Not enough concurrent slots are available.",
         "heavy_limit" => "All heavy slots are occupied.",
         "full_limit" => "All full-check slots are occupied.",
-        "project_limit" => "This project has reached its concurrent slot limit.",
+        "project_limit" => "This project has too few concurrent slots available.",
         "project_heavy_limit" => "This project has reached its heavy slot limit.",
         "project_full_limit" => "This project has reached its full-check slot limit.",
-        "resource_conflict" => "Another request holds an exclusive resource this task needs.",
+        "resource_conflict" => "An exclusive resource this task needs is in use.",
         "legacy_lock" => "A legacy build holds the heavy lock exclusively.",
         "queue_order" => "Queue ordering gives another request precedence.",
         "cpu_budget" => "The CPU reservation would exceed the scheduler budget.",
@@ -294,10 +318,6 @@ fn blockers(db: &Connection, id: i64, reason: &str) -> R<Vec<i64>> {
         "project_limit" => "h.project=q.project",
         "project_heavy_limit" => "h.project=q.project AND h.heavy",
         "project_full_limit" => "h.project=q.project AND h.full_check",
-        "resource_conflict" => {
-            "EXISTS (SELECT 1 FROM json_each(h.resources) a
-                JOIN json_each(q.resources) b ON a.value=b.value)"
-        }
         _ => return Ok(Vec::new()),
     };
     let mut statement = db.prepare(&format!(
@@ -307,6 +327,22 @@ fn blockers(db: &Connection, id: i64, reason: &str) -> R<Vec<i64>> {
     ))?;
     let ids = statement.query_map([id], |r| r.get(0))?;
     Ok(ids.collect::<Result<Vec<_>, _>>()?)
+}
+
+fn resource_blockers(db: &Connection, keys: &[String]) -> R<Vec<i64>> {
+    let mut statement = db.prepare(
+        "SELECT request_id,resources FROM scheduler_tasks
+         WHERE status IN ('admitted','running','quarantined') ORDER BY request_id",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next()? {
+        let held = serde_json::from_str::<Vec<String>>(&row.get::<_, String>(1)?)?;
+        if super::conflicts(&held, keys) {
+            ids.push(row.get(0)?);
+        }
+    }
+    Ok(ids)
 }
 
 pub fn explain(home: &Path, id: i64) -> R<Value> {
@@ -334,20 +370,43 @@ pub fn explain(home: &Path, id: i64) -> R<Value> {
     let code = reason.as_deref().unwrap_or_default();
     let mut summary = format!("Request {id} ({task}) is {status}.");
     let mut ids = Vec::new();
+    let mut services = Vec::new();
     if status == "queued" || status == "quarantined" {
         summary.push(' ');
         summary.push_str(explanation(code));
         if status == "queued" {
-            ids = blockers(&tx, id, code)?;
+            if code == "resource_conflict" {
+                let raw: String = tx.query_row(
+                    "SELECT resources FROM scheduler_tasks WHERE request_id=?",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                let keys = serde_json::from_str::<Vec<String>>(&raw)?;
+                ids = resource_blockers(&tx, &keys)?;
+                services = super::service::durable(&tx)?.blocking_services(&keys);
+            } else {
+                ids = blockers(&tx, id, code)?;
+            }
             if !ids.is_empty() {
                 summary.push_str(&format!(" Blocking requests {ids:?}."));
             }
+            for service in &services {
+                summary.push_str(&format!(
+                    " Blocking service {:.12} in checkout {:.12}.",
+                    service["service"].as_str().unwrap(),
+                    service["checkout"].as_str().unwrap()
+                ));
+            }
         }
     }
-    Ok(json!({
+    let mut report = json!({
         "schema_version":1,"request_id":id,"task":task,"status":status,"run_id":run,
         "reason":reason,"summary":summary,"blocking_request_ids":ids
-    }))
+    });
+    if !services.is_empty() {
+        report["blocking_services"] = Value::Array(services);
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -363,6 +422,7 @@ mod tests {
         let root = project.path();
         let home = root.join("unused");
         let initial = status(&home, root)?;
+        assert!(initial.get("services").is_none());
         assert_eq!(initial["schema_version"], 1);
         assert_eq!(initial["enabled"], false);
         assert_eq!(initial["budgets"]["cpu_millicores"]["limit"], Value::Null);
@@ -398,6 +458,7 @@ mod tests {
              PRAGMA user_version=3;"
         )?;
         let report = status(home, home)?;
+        assert!(report.get("services").is_none());
         assert_eq!(report["queued"], 1);
         assert_eq!(
             report["slots"]["heavy"],

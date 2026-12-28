@@ -90,9 +90,19 @@ impl Claims {
     pub fn exclusive(&mut self, kind: &str, value: impl AsRef<[u8]>) {
         self.keys.push(resource_key(kind, value));
     }
+
+    pub fn service(&mut self, claim: &queue::service::Claim) {
+        claim.extend(&mut self.keys);
+    }
+
+    pub(crate) fn stack_start(&mut self, checkout: &str, attempt: &str) {
+        if self.class == Class::Heavy {
+            self.keys.extend(queue::stack_start(checkout, attempt));
+        }
+    }
 }
 
-fn resource_key(kind: &str, value: impl AsRef<[u8]>) -> String {
+pub(crate) fn resource_key(kind: &str, value: impl AsRef<[u8]>) -> String {
     let mut digest = Sha256::new();
     digest.update(kind);
     digest.update([0]);
@@ -102,10 +112,10 @@ fn resource_key(kind: &str, value: impl AsRef<[u8]>) -> String {
 
 // Linked Git worktrees share a repository limit but have separate writable
 // snapshots. Never execute git or use a project path as a lock filename.
-fn repository(root: &Path) -> R<String> {
+fn repository(root: &Path, worktree: &str) -> R<String> {
     let git = root.join(".git");
     let Ok(info) = git.symlink_metadata() else {
-        return workspace::project_id(root);
+        return Ok(worktree.to_owned());
     };
     if info.is_dir() {
         return workspace::project_id(&git);
@@ -140,7 +150,7 @@ pub struct Reservation {
     tools: String,
 }
 
-fn tool_identity(root: &Path, policy: &Value) -> R<String> {
+fn tool_identity(root: &Path, canonical: &Path, policy: &Value) -> R<String> {
     let task = policy["task"]["name"].as_str().ok_or("Missing task")?;
     // Image workers and Next package tools have their own approval identities.
     if task == "image" {
@@ -155,10 +165,11 @@ fn tool_identity(root: &Path, policy: &Value) -> R<String> {
     }
     let mut tools: Vec<_> = names
         .into_iter()
-        .filter_map(|name| crate::detect::tool(name, root))
+        .filter_map(|name| crate::detect::tool_for_canonical_project(name, canonical))
         .collect();
     if crate::task::uses_tsc(root, task)? {
-        let tsc = crate::detect::tool("tsc", root).ok_or("Missing TypeScript compiler")?;
+        let tsc = crate::detect::tool_for_canonical_project("tsc", canonical)
+            .ok_or("Missing TypeScript compiler")?;
         if let Some(package) = tsc.parent().and_then(Path::parent) {
             for name in ["package.json", "lib/tsc.js", "lib/_tsc.js"] {
                 let path = package.join(name);
@@ -187,6 +198,11 @@ fn limit(values: &Value, key: &str) -> u64 {
 // A cooperative guard against accidental recursive scheduling. It only denies entry.
 pub const WORKFLOW_CHILD: &str = "NATIVEBUILD_WORKFLOW_CHILD";
 
+/// Whether the machine config queues image work for this checkout.
+pub(crate) fn enabled(root: &Path) -> R<bool> {
+    Ok(config::execution_at(&crate::state_dir()?, root, "image")?.is_some())
+}
+
 pub fn enter(
     root: &Path,
     task: &str,
@@ -198,7 +214,7 @@ pub fn enter(
         return Err("Nested scheduler entry from a verification workflow".into());
     }
     let home = crate::state_dir()?;
-    let Some(policy) = config::execution(&home, root, task)? else {
+    let Some((canonical, policy)) = config::execution_at(&home, root, task)? else {
         if *options != Options::default() {
             return Err(
                 "--priority, --queue-timeout and --no-wait require scheduler.enabled = true".into(),
@@ -208,12 +224,15 @@ pub fn enter(
     };
     let _admission = trace::enter(Phase::Admission);
     let order = options.order(&policy)?;
-    let worktree = workspace::project_id(root)?;
-    let repository = repository(root)?;
+    let worktree = workspace::canonical_project_id(&canonical);
+    let repository = repository(&canonical, &worktree)?;
     let mut claims = plan()?;
-    let tools = tool_identity(root, &policy)?;
+    let tools = tool_identity(root, &canonical, &policy)?;
     if claims.class != Class::Light {
         claims.exclusive("worktree", &worktree);
+    }
+    if policy["task"]["preflight_overlap"] == true {
+        claims.keys.push(queue::extra_slot(&worktree));
     }
     for value in policy["task"]["exclusive"].as_array().unwrap() {
         claims.exclusive("named", value.as_str().unwrap());
@@ -264,28 +283,49 @@ pub fn enter(
 }
 
 impl Reservation {
+    pub fn finish_workflow(
+        &mut self,
+        id: i64,
+        status: &str,
+        code: Option<i32>,
+        elapsed: u64,
+        details: &Value,
+    ) -> R<Value> {
+        self.permit
+            .finish_workflow(id, status, code, elapsed, details)
+    }
+
     fn revalidate(&self) -> R<()> {
         let home = crate::state_dir()?;
         let task = self.policy["task"]["name"].as_str().unwrap();
-        if tool_identity(&self.root, &self.policy)? != self.tools {
-            return Err("Task tool changed while queued. Inspect again.".into());
-        }
-        let same_policy = config::execution(&home, &self.root, task)?.is_some_and(|p| {
-            p["machine_revision"] == self.policy["machine_revision"]
-                && p["project_revision"] == self.policy["project_revision"]
-                && p["task"]["workflow_stages"] == self.policy["task"]["workflow_stages"]
-        });
-        if !same_policy
-            || workspace::project_id(&self.root)? != self.worktree
-            || repository(&self.root)? != self.repository
+        let changed = "Scheduler policy or worktree changed while queued. Inspect again.";
+        let (canonical, policy) = config::execution_at(&home, &self.root, task)?.ok_or(changed)?;
+        if policy["machine_revision"] != self.policy["machine_revision"]
+            || policy["project_revision"] != self.policy["project_revision"]
+            || policy["task"]["workflow_stages"] != self.policy["task"]["workflow_stages"]
+            || workspace::canonical_project_id(&canonical) != self.worktree
+            || repository(&canonical, &self.worktree)? != self.repository
         {
-            return Err("Scheduler policy or worktree changed while queued. Inspect again.".into());
+            return Err(changed.into());
+        }
+        if tool_identity(&self.root, &canonical, &self.policy)? != self.tools {
+            return Err("Task tool changed while queued. Inspect again.".into());
         }
         Ok(())
     }
 }
 
 impl Admission {
+    pub(crate) fn matches_stack_policy(&self, budget: &Value) -> bool {
+        matches!(self, Self::Reserved(active)
+            if budget.get("machine_revision") == Some(&active.policy["machine_revision"])
+                && budget.get("project_revision") == Some(&active.policy["project_revision"]))
+    }
+
+    pub fn preflight_overlap(&self) -> bool {
+        matches!(self, Self::Reserved(active) if active.policy["task"]["preflight_overlap"] == true)
+    }
+
     pub fn request_id(&self) -> Option<i64> {
         match self {
             Self::Legacy => None,
@@ -355,7 +395,12 @@ impl Admission {
         match self {
             Self::Legacy => {
                 let db = crate::timeline()?;
-                let id = db.start(project, hash, name, details)?;
+                // The final event replaces this record along with the other details.
+                let mut opening = details.clone();
+                if let Some(owner) = super::recovery::owner() {
+                    opening["owner"] = owner;
+                }
+                let id = db.start(project, hash, name, &opening)?;
                 Ok((Rc::new(db), id))
             }
             Self::Reserved(active) => {

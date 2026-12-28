@@ -1,6 +1,7 @@
 use super::{
     apple,
     plan::{Request, Worker},
+    residue::Claim,
 };
 use crate::{
     task::{self, Interrupts},
@@ -17,7 +18,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-fn run(cmd: &mut Command, signals: &Interrupts) -> R<()> {
+pub(super) fn run(cmd: &mut Command, signals: &Interrupts) -> R<()> {
     let code =
         task::supervise(cmd, signals, || Ok(signals.cancelled()))?.ok_or("Worker cancelled")?;
     if !code.success() {
@@ -36,6 +37,25 @@ fn identify(path: &Path) -> Option<Value> {
         "ctime":[meta.ctime(),meta.ctime_nsec()]}))
 }
 
+// The Apple service is per user. Unrelated writes to HOME must not invalidate approval.
+fn apple_home() -> R<Value> {
+    let home = env::var_os("HOME").ok_or("Missing HOME")?;
+    let home = Path::new(&home);
+    if !home.is_absolute() || !home.is_dir() {
+        return Err("Apple Container needs an absolute home directory".into());
+    }
+    let path = home.canonicalize()?;
+    let meta = path.metadata()?;
+    Ok(json!({"path":path, "device":meta.dev(), "inode":meta.ino()}))
+}
+
+pub(crate) fn apple_identity(root: &Path) -> R<Value> {
+    let cli = crate::detect::tool("container", root)
+        .and_then(|path| identify(&path))
+        .ok_or("Apple Container CLI unavailable outside the image layout")?;
+    Ok(json!({"cli":cli,"home":apple_home()?}))
+}
+
 // Only read local metadata during planning. Recheck after queueing and before transfer.
 pub(super) fn identity(request: &Request) -> R<Value> {
     let worker = request.worker.ok_or("Worker required")?;
@@ -48,17 +68,12 @@ pub(super) fn identity(request: &Request) -> R<Value> {
         None
     };
     let mut identity = json!({"cli":cli,"socket":socket,"plugin":plugin});
+    if worker == Worker::Buildkit {
+        identity["local_inputs"] = json!("approval-scoped-v1");
+    }
     if worker == Worker::Apple {
-        // Apple's CLI uses the caller's per-user service, unlike the explicit
-        // Unix socket providers. Creating another file in HOME is harmless.
-        let home = env::var_os("HOME").ok_or("Missing HOME")?;
-        let home = Path::new(&home);
-        if !home.is_absolute() || !home.is_dir() {
-            return Err("Apple Container needs an absolute home directory".into());
-        }
-        let path = home.canonicalize()?;
-        let meta = path.metadata()?;
-        identity["home"] = json!({"path":path, "device":meta.dev(), "inode":meta.ino()});
+        identity["home"] = apple_home()?;
+        identity["export_method"] = json!(apple::EXPORT_METHOD);
     }
     Ok(identity)
 }
@@ -68,6 +83,7 @@ pub(super) fn export(
     root: &Path,
     signals: &Interrupts,
     report: &Value,
+    claim: &Claim,
 ) -> R<Option<String>> {
     let approved = &report["worker_identity"];
     let worker = request.worker.ok_or("Worker required")?;
@@ -99,19 +115,22 @@ pub(super) fn export(
             .process_group(0);
         cmd
     };
-    let mut cmd = command();
     if worker == Worker::Apple {
-        cmd.env(
-            "HOME",
-            approved["home"]["path"]
-                .as_str()
-                .ok_or("Missing approved Apple home")?,
-        );
-        apple::configure(&mut cmd, request);
+        let home = approved["home"]["path"]
+            .as_str()
+            .ok_or("Missing approved Apple home")?;
+        apple::export(request, root, signals, claim, || {
+            check()?;
+            let mut cmd = command();
+            cmd.env("HOME", home).stdin(claim.stdin()?);
+            Ok(cmd)
+        })?;
         check()?;
-        run(&mut cmd, signals)?;
         return Ok(None);
     }
+    claim.sweep(|_| Ok(()));
+    let mut cmd = command();
+    cmd.stdin(claim.stdin()?);
     let socket = Path::new(
         approved["socket"]["path"]
             .as_str()
@@ -178,16 +197,30 @@ pub(super) fn export(
         }
         cmd.arg("context");
     } else {
+        // BuildKit can reuse old bytes when size and mtime match. Give each
+        // approved snapshot its own local sources. A worker that skips the
+        // policy cannot request a default context from this client.
+        let approval = report["approval"]
+            .as_str()
+            .ok_or("Missing worker approval")?;
+        let mut rules = Vec::new();
+        cmd.args(["--addr", &addr, "build", "--frontend", "dockerfile.v0"]);
+        for name in ["context", "dockerfile"] {
+            let key = format!("nb-{name}-{}", &approval[..32]);
+            cmd.arg("--local").arg(format!("{key}=context"));
+            rules.push(json!({
+                "action":"CONVERT",
+                "selector":{"identifier":format!("local://{name}")},
+                "updates":{"identifier":format!("local://{key}")}
+            }));
+        }
+        serde_json::to_writer(
+            fs::File::create_new(root.join("source-policy.json"))?,
+            &json!({"rules":rules}),
+        )?;
         cmd.args([
-            "--addr",
-            &addr,
-            "build",
-            "--frontend",
-            "dockerfile.v0",
-            "--local",
-            "context=context",
-            "--local",
-            "dockerfile=context",
+            "--source-policy-file",
+            "source-policy.json",
             "--opt",
             &format!("platform={}", request.platform),
             "--output",

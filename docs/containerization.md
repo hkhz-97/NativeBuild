@@ -4,30 +4,30 @@
 
 The goal is to take a supported project from checkout to a running stack, a complete test suite, and a verified OCI image on a clean Apple Silicon Mac with Docker absent. The same project must be able to publish that image to an approved registry and verify it in Linux CI. Keep native execution available for fast local feedback. Use Linux containers when a service, production image, or required check needs Linux.
 
-The [offline inventory](../README.md#inspect-container-dependencies-offline) reports likely dependencies and blockers. The [current image pipeline](../README.md#build-a-linux-image) plans builds and verifies OCI output. The live [fixture results](measurement-template.md#linux-images) cover Docker on ARM64. Apple Container and standalone BuildKit have adapter tests. Their live behavior, the runtime commands below, Compose compatibility, and the migration remain unverified. New runtime, service, network, volume, Compose and registry commands in this plan are proposals.
+The [offline inventory](../README.md#inspect-container-dependencies-offline) reports likely dependencies and blockers. The [current image pipeline](../README.md#build-a-linux-image) plans builds and verifies OCI output. Live ARM64 fixture builds cover [Docker](measurement-template.md#linux-images) and [Apple Container and standalone BuildKit](benchmarks.md#docker-free-image-exports). Both fixtures ran on the [one-shot Apple runtime](../README.md#run-a-verified-image-on-apple-silicon). The [service controls](../README.md#manage-an-apple-container-service) also recovered an isolated guest after controller interruption. [Checkout networking](../README.md#connect-services-in-one-checkout) and [persistent storage](../README.md#keep-service-data-across-restarts) have offline coverage. The [Compose preview](../README.md#preview-a-compose-stack-offline) resolves a selected stack offline. The [local stack commands](../README.md#start-and-stop-a-local-stack) have simulator coverage for digest-pinned images. Live qualification and registry transfers remain open. Migration remains unverified.
 
 ## Delivery order
 
-Use NB-34 through NB-45 as the suggested landing order. The prerequisite column defines the dependency graph. After NB-34, Compose planning can proceed alongside image work. After NB-35, registry work can proceed alongside the runtime. After NB-37, scheduling, networks, and storage can proceed independently. Keep the current D2 and D3 priorities in the [roadmap](roadmap.md).
+Use NB-34 through NB-45 as the suggested landing order. The prerequisite column defines the dependency graph. After NB-34, Compose planning can proceed alongside image work. After NB-35, registry work can proceed alongside the runtime. After NB-37, NB-38 adds the scheduler reservations used by port publication and volume attachment. Keep the current D2 and D3 priorities in the [roadmap](roadmap.md).
 
 | Phase | Change | Requires | Main files or proposed modules |
 | --- | --- | --- | --- |
 | D4 | NB-34 · Inventory and execution plan | NB-12 | `src/detect.rs`, `src/image/plan.rs`, `tests/image_reference.py` |
 | D4 | NB-35 · Docker-independent builds | NB-34, NB-13 worker adapters | `src/image/{apple,buildkit,verify}.rs`, `tests/measure_images.py` |
-| D5 | NB-36 · Run a verified image | NB-35, NB-14 fixture checks | `src/runtime/{mod,apple}.rs`, `tests/phase_d.py` |
-| D5 | NB-37 · Manage a service | NB-36, NB-30 | `src/runtime/lifecycle.rs`, `src/timeline.rs`, `src/main.rs` |
-| D5 | NB-38 · Schedule mixed work | NB-37, NB-31 | `src/core/{scheduler,queue,monitor}.rs`, `tests/measure_mixed.py` |
-| D6 | NB-39 · Networks and discovery | NB-37 | `src/runtime/network.rs`, `tests/networks.py` |
-| D6 | NB-40 · Volumes and databases | NB-37 | `src/runtime/volume.rs`, `src/services/`, `tests/volumes.py` |
-| D7 | NB-41 · Read Compose files | NB-34 | `src/compose/plan.rs`, `fixtures/compose/`, `tests/compose_plan.py` |
-| D7 | NB-42 · Start and stop stacks | NB-38, NB-39, NB-40, NB-41 | `src/compose/stack.rs`, `src/main.rs`, `tests/compose_stack.py` |
+| D5 | NB-36 · Run a verified image | NB-35, NB-14 fixture checks | `src/runtime/{mod,apple}.rs`, `src/image/runtime.rs`, `tests/check_container_run.py` |
+| D5 | NB-37 · Manage a service | NB-36, NB-30 | `src/runtime/{lifecycle,store}.rs`, `src/timeline.rs`, `tests/check_service.py` |
+| D5 | NB-38 · Schedule mixed work | NB-37, NB-31 | `src/core/queue/service.rs`, `src/runtime/lifecycle.rs`, `tests/check_service_scheduler.py`, `tests/measure_service_scheduler.py` |
+| D6 | NB-39 · Networks and discovery | NB-37, NB-38 | `src/runtime/network.rs`, `src/runtime/lifecycle/attachment.rs`, `tests/check_network_offline.py` |
+| D6 | NB-40 · Volumes and databases | NB-37, NB-38 | `src/runtime/volume.rs`, `src/runtime/volume/`, `tests/check_volume_offline.py`, `tests/measure_volume.py` |
+| D7 | NB-41 · Read Compose files | NB-34 | `src/compose/`, `fixtures/compose/`, `tests/check_compose_offline.py`, `tests/measure_compose.py` |
+| D7 | NB-42 · Start, update and stop stacks | NB-38, NB-40, NB-41, plus NB-39 for networked stacks | `src/compose/{stack,reconcile}.rs`, `src/runtime/lifecycle/stack.rs`, `src/runtime/lifecycle/stack/replace.rs`, `tests/check_stack_*.py` |
 | D8 | NB-43 · Registry transfers | NB-35 | `src/image/registry.rs`, `tests/registry.py` |
 | D8 | NB-44 · Linux CI and release parity | NB-42, NB-43, NB-32 | `tests/phase_d.py`, `tests/ci/`, `docs/measurement-template.md` |
 | D8 | NB-45 · Migrate and retire Docker | NB-44, NB-33 | `tests/migration/`, `docs/installation.md`, `README.md` |
 
 Use one reviewable change per row. Start from the current main branch once its prerequisites are available. Review command syntax, defaults, approvals, and destructive actions with the operator before merging any change to those interactions. Keep each box open until the corresponding evidence exists.
 
-The early runtime checks use disposable fixtures and local images. Keep services isolated from concurrent project work until NB-38 accounts for their claims. NB-41 can parse pull policies before NB-43 lands. Until then, NB-42 must stop during planning if a stack needs a registry transfer. NB-44 tests the combined path.
+The early runtime checks use disposable fixtures and local images. NB-38 accounts for service claims. Keep live qualification separate from concurrent project work. NB-41 can parse pull policies before NB-43 lands. Until then, NB-42 must stop during planning if a stack needs a registry transfer. NB-44 tests the combined path.
 
 ## Execution and ownership
 
@@ -62,32 +62,36 @@ Optionally select one `--worker apple|buildkit|docker`. The report records wheth
 
 ### NB-35 · Export a verified OCI image
 
-- [ ] Exercise the Apple adapter on a real Mac and the standalone buildctl adapter against an approved worker without a Docker daemon. Probe each separately. Bind approval to the provider, endpoint, platform, build target, cache policy, and immutable inputs. Keep caches separate across trust domains.
+- [x] Exercise the Apple adapter on a real Mac and the standalone buildctl adapter against an approved worker without using a Docker daemon. Probe each separately. Bind approval to the provider, endpoint, platform, build target, cache policy and immutable inputs.
+- [ ] Verify cache isolation across separate trust domains. The two local builders exercised one user's trusted fixtures.
 - [x] **Unit** — [Worker checks](../tests/images.rs) and [OCI verification](../src/image/verify.rs) reject missing workers, wrong platforms, corrupt layers and unexpected manifests. Tests cover cancellation, Apple home changes and same-size edits that preserve modification time.
 - [x] **Offline comparison tools** — [Replay both fixtures](measurement-template.md#apple-container-and-standalone-buildkit) with simulated workers. Check the user, entrypoint, target, selected asset hashes, permissions, architecture and required data link. Keep live qualification separate.
-- [ ] **Live** — Build both existing multi-stage fixtures cold, warm, edited, with fresh base images, and without cache. Inspect the exported [OCI layout](https://github.com/opencontainers/image-spec/blob/main/image-layout.md) independently. Verify filesystem, entrypoint, user, assets, and architecture. Record differences in image digests.
-- [ ] **Measure** — Run the [paired comparison](../tests/measure_images.py) against each approved live worker. Investigate median overhead above 5%, including export. Track VM startup and cache misses separately.
+- [x] **Live** — [Both builders exported both fixtures](benchmarks.md#docker-free-image-exports) warm, after edits, with base resolution requested and without build cache. Independently inspect the [OCI layout](https://github.com/opencontainers/image-spec/blob/main/image-layout.md), launch settings, selected file bytes and permissions, assets and architecture. All eight uncached pairs differed in manifest digest.
+- [x] **Cancel** — Signal the client after the dependency installation step appears on each builder and fixture. Require the cancellation diagnostic, no staging residue, no published image and no temporary Apple tag.
+- [ ] **Cold** — Repeat on clean workers. Separate VM startup, readiness and guest resources from the foreground client. Investigate the uncached configuration and manifest differences.
+- [ ] **Measure** — Extend the [paired comparison](../tests/measure_images.py) to at least 20 warm pairs and five pairs per other scenario. Repeat the two single-pair SQLite pull results above 5% overhead with balanced order. Keep recording cache misses and transfers.
 
 ## D5 · Run and schedule containers
 
 ### NB-36 · Boot the exact verified image
 
-- [ ] Add a runtime adapter with capability checks, image import, create, start, wait, signal, and remove. Propose `nativebuild container run IMAGE@DIGEST` for one-shot Linux work. Preserve the existing `nativebuild run PROJECT TASK` contract.
-- [ ] **Unit** — Reject mutable identity after approval, an incompatible target, and unsupported isolation settings before launch.
-- [ ] **Live** — Generalize the existing [smoke tests](../tests/phase_d.py) to boot both verified images with Docker absent. Check non-root execution, a read-only root, writable temporary storage, and denied network access. Repeat the damaged-image cases and confirm the correct failures.
-- [ ] **Measure** — Compare time to the first successful health check with the direct runtime. Investigate warm p95 overhead above 10%. Record cold VM startup separately.
+- [x] Add [one-shot Apple execution](../README.md#run-a-verified-image-on-apple-silicon) with offline review, import, create, inspect, attached start, wait, cancellation and ownership checks before removal. Preserve `nativebuild run PROJECT TASK`.
+- [x] **Unit** — Reject stale CLI approval, an incompatible target, a changed image and unsupported isolation. The [offline replay](../tests/check_runtime_offline.py) also exercises cancellation and foreign resources.
+- [x] **Live** — The [fixture checks](../tests/check_container_run.py) booted both verified images without invoking Docker. Both guests proved non-root execution, read-only root, writable temporary storage and loopback-only networking. All six damaged variants failed as expected.
+- [ ] **Measure** — Extend the [initial paired measurements](benchmarks.md#verified-container-runs) to at least 20 warm pairs. Investigate p95 overhead above 10%. Separate cold VM startup and guest resource usage. Confirm behavior on a clean host with Docker absent.
 
 ### NB-37 · Manage long-lived services
 
-- [ ] Add project-scoped `ps`, `logs`, `exec`, and `container start|stop|restart|rm`. Keep `stop RUN_ID` intact. Record starting, healthy, unhealthy, stopping, stopped, and unknown states. Return child exit codes and bound log retention. Require an explicit target and approval for interactive execution.
-- [ ] **Unit** — Test duplicate starts, stale instance IDs, interrupted transitions, redaction, and concurrent stop requests. Refuse to remove foreign or ambiguously owned resources.
-- [ ] **Live** — Start a service, disconnect the CLI, reconnect, inspect logs, execute a probe, restart, and stop twice. Kill the controller mid-start. Reconcile the surviving instance without launching a duplicate. Preserve an unrelated service.
-- [ ] **Measure** — Over 100 cycles, require zero leaked instances, identities, or ports. Investigate p95 stop acknowledgement above 2 seconds. Measure graceful shutdown separately.
+- [x] Add checkout-scoped [service commands](../README.md#manage-an-apple-container-service) under `container` and preserve `stop RUN_ID`. Record starting, healthy, unhealthy, stopping, stopped and unknown states. Return child exit codes, require explicit execution approval including stdin mode and bound log retrieval. NativeBuild retains no guest log history.
+- [x] **Unit** — [Offline replay](../tests/check_service_offline.py) covers duplicate starts, stale identities, interrupted import and deletion, redaction, concurrent stops and interactive execution. Ambiguous inventories and foreign resources block removal.
+- [x] **Live** — [Two isolated services](benchmarks.md#apple-service-recovery) passed reconnection, logs, approved probes, restart and repeated stop checks. Killing the controller mid-start left the original instance recoverable. Removing it preserved the other guest and its boot identity.
+- [x] **Measure** — Extend the [short rehearsal](measurement-template.md#verify-apple-service-recovery) to [100 cycles](benchmarks.md#live-containers-volumes-and-stacks-over-mcp). Require zero leaked instances, identities or ports. Investigate p95 stop acknowledgement above 2 seconds. Measure graceful shutdown separately.
 
 ### NB-38 · Share the scheduler with native jobs
 
-- [ ] Reserve startup work and long-lived CPU, RAM, ports, volumes, and database claims separately. Release the startup slot once ready. Keep service reservations across CLI exit until shutdown is confirmed. Count a shared VM once. Let dependents reuse a parent reservation under NB-31. Reject an impossible plan before starting a partial stack.
-- [ ] **Unit** — Cover single-slot nesting, concurrent checkouts, paused admission, priority changes, cancellation, stale leases, and unavailable VM measurements. Never release a live service's exclusive claims on client exit.
+- [x] Reserve [startup work and service resources](intelligent-task-scheduler.md#service-reservations) separately. Release the worker slot after readiness. Keep CPU, RAM and approved resource keys across CLI exit until shutdown is confirmed. Count a shared VM once. Reject an impossible combined startup and VM budget before import.
+- [x] **Offline** — [Service tests](../tests/check_service_scheduler.py) cover single-slot parent verification, two checkouts, paused admission, priority changes, cancellation and stale controllers. [Budget tests](../src/core/queue/service.rs) cover shared VM accounting, fairness and missing telemetry.
+- [x] [Check the aggregate budget](intelligent-task-scheduler.md#service-reservations) of the selected stack before any member starts. Per-service admission still accounts for active reservations and pressure.
 - [ ] **Live** — Start PostgreSQL, run a native type check and a Linux build, and queue a full suite. Cancel a dependent, restart the CLI, and confirm the database remains available to other owners. Verify that cleanup releases every claim.
 - [ ] **Measure** — Repeat the [scheduler matrix](intelligent-task-scheduler.md#experiment-matrix) with services running for 60 minutes. Apply the NB-33 hard budgets and investigate an interactive p95 regression above 5% against matched static runs.
 
@@ -95,57 +99,107 @@ Optionally select one `--worker apple|buildkit|docker`. The report records wheth
 
 ### NB-39 · Isolate networks and resolve service names
 
-- [ ] Create a private network per project and checkout. Resolve service names and aliases within it. Publish requested host ports on loopback by default. Give native clients a resolved host endpoint. Require explicit approval for wider exposure.
-- [ ] **Unit** — Reject conflicting ports, duplicate aliases, and unsupported network modes. Test concurrent allocation and cleanup after partial startup.
-- [ ] **Live** — Boot two stacks that both use `db`. Check service-to-service DNS and a native health probe. Deny cross-project connections. Restart one database and verify discovery and cleanup.
+**Deferred for the [current phase](roadmap.md#delivery-plan).** The remaining DNS and networking checks apply when qualifying networked stacks. They do not block local build or test work. Existing runtime isolation and approval rules still apply.
+
+- [x] Request one [host-only network per checkout](../README.md#connect-services-in-one-checkout). Include aliases and loopback TCP mappings in the service approval. Resolve healthy services by name or alias using the current runtime attachment. Return the approved host endpoint for native clients. Reject wider exposure. Any future wider binding requires explicit approval.
+- [x] **Offline**. [Check conflicts, concurrent port allocation and release, drift and partial startup](measurement-template.md#verify-checkout-networking). Preserve stopped peers and refuse to replace a missing shared network.
+- [x] **Offline** — [Exercise an application DNS resolver](measurement-template.md#test-application-dns-offline) over loopback and simulate its stack lifecycle. Keep the system DNS test independent. An incorrect database result must stop the rehearsal before migration.
+- [ ] **Live** — Boot two stacks that both use `db`. Check service-to-service DNS and a native health probe. Deny cross-project connections. Restart one database and verify discovery and cleanup. Record explicit application DNS and system lookups separately.
 - [ ] **Measure** — Compare 100 DNS lookups and HTTP probes with the direct runtime. Investigate p95 overhead above 10%. Require zero incorrect destinations or remaining port listeners after teardown.
 
 ### NB-40 · Preserve data across restarts
 
-- [ ] Distinguish disposable test data, named volumes, and explicitly approved bind mounts. Default source mounts to read-only. Track ownership, mount mode, and backup identity. Keep named volumes on normal shutdown. Separate data deletion from cache cleanup.
-- [ ] **Unit** — Test path escapes, link replacement, read-only writes, incompatible database versions, foreign volumes, and interrupted restores.
-- [ ] **Live** — Write SQLite and PostgreSQL records, restart the stack, and compare rows, schema, and migration history. Restore a backup into fresh volumes and run the same assertions. A failed migration must leave the original data recoverable.
+- [x] Distinguish disposable data, [NativeBuild named volumes and read-only source mounts](../README.md#keep-service-data-across-restarts). Bind approval to the directory identities and access modes. Preserve volumes on service removal. Require separate content-bound approval for permanent deletion.
+- [x] **Offline**. [Storage tests](measurement-template.md#verify-service-storage) cover path escapes, replaced directories, writable source settings, PostgreSQL version mismatches, foreign state and interrupted restore. Real SQLite checks include migration rollback.
+- [x] **Local SQLite timing**. [Compare detached backup and restore](benchmarks.md#sqlite-volume-backup-and-restore) with the SQLite CLI. Both medians were within 3% after optimizing large-file copies and verification.
+- [x] Confirm UID 1000 can write to the managed directory and cannot change a writable host fixture through the read-only mount. Check a fresh start and restart on Apple Container. The [live MCP check](../tests/agent/check_live.py) covers this with SQLite.
+- [x] **Live** — [Checked with two services](benchmarks.md#live-containers-volumes-and-stacks-over-mcp). Write SQLite and PostgreSQL records, restart the stack, and compare rows, schema, and migration history. Restore a backup into fresh volumes and run the same assertions. A failed migration must leave the original data recoverable.
 - [ ] **Measure** — Compare import and restore time on a fixed dataset with direct database tools. Investigate median overhead above 10%. Record disk growth and require zero lost records or leaked test volumes.
 
 ## D7 · Run existing Compose projects
 
 ### NB-41 · Preview the effective stack
 
-- [ ] Implement a read-only `nativebuild compose plan` against the [Compose Specification](https://github.com/compose-spec/compose-spec/blob/main/spec.md). Resolve selected files, overrides, profiles, and variable precedence into a deterministic service graph. Show required approvals and missing capabilities before side effects.
-- [ ] **Unit** — Test cycles, missing variables, conflicting overrides, unsafe paths, secrets in diagnostics, and unknown fields. Identify the source file, service, and field for each blocker.
+- [x] [Preview a stack offline](../README.md#preview-a-compose-stack-offline) with `nativebuild compose plan`. Resolve selected files, overrides, profiles and variables into a deterministic graph. Show required approvals and missing capabilities.
+- [x] **Unit** — The [parser and model tests](../src/compose/) and [CLI cases](../tests/check_compose_offline.py) cover cycles, variable resolution, conflicting overrides, unsafe paths, redaction and unknown fields. Blockers carry a relative file, service where applicable, field and reason code.
 - [ ] **Live** — Compare the normalized graph with `docker compose config` on a separate reference host using synthetic values. Replay the saved expectations on the clean Mac with Docker absent. Require identical effective settings for each supported field.
-- [ ] **Measure** — Time an offline 100-service fixture. Investigate warm p95 above 500 ms. Require zero network requests, runtime starts, or environment file writes.
+- [x] **Measure** — The [100-service preview](benchmarks.md#offline-compose-preview) finished below 500 ms at warm p95 with network access, child processes and file writes denied.
 
-Publish a versioned compatibility table with one passing case and one rejection case per feature. The initial target is the subset below. Treat every unimplemented behavior as a blocker for projects that require it.
+#### Compose preview compatibility v1
 
-| Area | Target for the first supported profiles | Block until separately qualified |
+`compatible` describes the selected graph. `executable` is always false. A passing preview only checks the supported syntax, local inputs and relationships. It cannot verify an image, confirm a Dockerfile stage exists, test readiness, reserve a port or grant execution approval. See [upstream behavior](upstream.md#compose-preview) and the [reference procedure](measurement-template.md#verify-the-offline-compose-preview).
+
+| Feature | Passing example | Rejection example |
 | --- | --- | --- |
-| Images | `image`, local `build.context`, Dockerfile, stage, platform, pull policy | Remote contexts, build secrets, SSH forwarding |
-| Processes | Command, entrypoint, working directory, user, environment, `env_file`, profiles | Privileged mode, host devices, Docker socket mounts |
-| Readiness | `healthcheck`, `depends_on` conditions, one-shot migrations, bounded restart policies | Unsupported restart or orchestration semantics |
-| Connectivity | Project networks, aliases, explicit port mappings | Host networking, external networks, custom drivers |
-| Storage | Named volumes, approved bind mounts, temporary storage | Foreign volumes, unsupported secret or config drivers |
+| Files and overrides | [Base](../fixtures/compose/compose.yaml) plus [override](../fixtures/compose/compose.override.yaml) | Parent paths, symlinks, hard-linked files or a FIFO |
+| YAML | One mapping per file, explicit keys | Duplicate keys, anchors, aliases, merge keys, tags or multiple documents |
+| Interpolation | Shell over ordered `--env-file` inputs, `${PORT:-8080}` | Missing required variable, interpolation in a public dependency name |
+| Profiles and targets | `--profile tools` or `--service migrate` with dependencies | Unknown service or dependency in a disabled profile |
+| Image | `example/database:16` | `Invalid Image` |
+| Build | Local `./app`, `Dockerfile` and stage `preview` | Remote context, `../escape` recipe, invalid stage name, secrets or SSH |
+| Platform and pull policy | `linux/arm64` with `missing`, `always`, `never` for images, `build` for local builds | `windows/amd64` or `every_12h` |
+| Command and entrypoint | Replace each string or argument vector, clear with an empty list | A command mapping or a non-string argument |
+| User and working directory | `1000` or `1000:1000`, `/app` | `0:0` or a relative guest directory |
+| Environment | Service `environment` over ordered `env_file` values | Nested value, missing file or `../outside.env` |
+| Dependencies | `service_started`, `service_healthy`, `service_completed_successfully` | Cycle, disabled required health check, optional dependency or restart on a migration |
+| Health | `CMD` with `5s` interval and 5 retries | Unknown probe form or simultaneous disable and test |
+| Restart | `no` or `on-failure:3` with a limit of 1–10 | `always` or an unbounded retry policy |
+| Networks and aliases | Project network, `internal: true` and alias `storage` | Undefined or external network, invalid alias or name collision |
+| Ports | `127.0.0.1:18080:8080` or equivalent long form, TCP ports 2–65535 | Wildcard address, UDP, host collision or repeated guest port |
+| Volumes | Declared `records:/data` or anonymous `/cache` | Undeclared name, external driver or duplicate target in one file |
+| Bind mounts | Existing `./app:/source:ro` | Write access, hidden path, socket or link outside the checkout |
+| Temporary storage | `tmpfs: [/tmp]` | Relative target or collision with a volume |
+| Isolation | Omit host access settings | [Privileged mode, host networking, SSH or socket mount](../fixtures/compose/blocked.yaml) |
+
+Interpolation runs before each file merges. Keys and names stay literal. Mounts merge by guest target, equivalent ports coalesce, and later command, entrypoint and health test values replace earlier ones. Selection follows dependencies and breaks ties by service name. Services and aliases must pass the runtime's [DNS label checks](../src/runtime/network.rs). A cycle clears the order and reports only edges inside the cycle.
+
+Syntax and interpolation errors block the whole input, even in disabled profiles. `inactive_blockers` lists issues found while reading unselected services. The planner skips their environment files and runtime-specific validation. Enable the profile to check it fully. Unsupported fields on selected services and top-level resources block the preview.
+
+The planner accepts up to 32 Compose files, 32 project environment files and 1,024 services. Input limits include 2 MiB per file, 8 MiB read across files, 4 MiB of expanded text per file and 16 MiB across the plan. Repeated reads and failed parses consume the budget. The planner also limits nesting, input events and file lookups.
 
 ### NB-42 · Reconcile a stack
 
-- [ ] Add `nativebuild up` and `nativebuild down` for the reviewed plan. Support explicit project, file, profile, and service selection. Start independent services in parallel within limits. Wait for the declared readiness or successful completion condition. Stop in reverse dependency order. Repeated `up` should preserve unchanged healthy services.
-- [ ] **Unit** — Verify cancellation during startup, a failed migration, unhealthy dependencies, profile changes, restart limits, and interruption during teardown. Roll back only resources created by that attempt. Keep pre-existing services and persistent data.
-- [ ] **Live** — Run an API, PostgreSQL, a one-shot migration, and a web service. Inspect `ps`, follow `logs`, use `exec`, and run the complete suite. Repeat `up`, change one service, then repeat `down`. Compare readiness, failures, exit codes, and remaining resources against the reference stack.
+- [x] Add [`nativebuild up` and `nativebuild down`](../README.md#start-and-stop-a-local-stack) with separate review digests. Select the checkout, files, profiles and services. Resolve local image inputs, check the selected budget, wait for readiness or verified job completion and tear down in reverse dependency order. Repeated `up` preserves unchanged healthy services.
+- [x] **Offline** — [Coordinator tests](../src/compose/reconcile.rs) cover bounded parallel dispatch, readiness, retry limits, cancellation and interrupted teardown. [Service tests](../tests/check_stack_offline.py) and [job tests](../tests/check_stack_jobs.py) cover failures, profile changes, ownership, persistent data and migration replay.
+- [x] **Offline** — [Replace one changed service](../README.md#replace-one-stack-service) with explicit approval. Block dependents, jobs and writable managed volumes. Verify failed readiness, restoration, interrupted cleanup and the remaining scheduler claims.
+- [x] **Offline** — [Start independent services concurrently](../README.md#start-independent-services-together). [Simulator tests](../tests/check_stack_parallel.py) require overlapping start calls, distinct scheduler admissions, dependency readiness, cancellation and rollback. Validate actual guest overlap during live qualification.
+- [x] **Live rehearsal** — [Test a disposable Apple stack](measurement-template.md#rehearse-a-disposable-apple-stack). The [address-based run](benchmarks.md#disposable-apple-stack) verified PostgreSQL, one migration, API and web responses, `ps`, a log tail, `exec`, unchanged `up`, web replacement and repeated `down`. Guest DNS failed independently.
+- [ ] **Live qualification** — Demonstrate overlapping boot operations. Follow logs, run the complete suite, and compare readiness, failures, exit codes and remaining resources against the reference stack. Track the guest DNS failure separately under [NB-39](#nb-39--isolate-networks-and-resolve-service-names).
 - [ ] **Measure** — Compare cold startup, warm startup, an unchanged restart, one edited service, and teardown with Docker Compose on equivalent hardware. Investigate a median slowdown above 5%. An unchanged `up` must recreate zero services.
+
+#### Stack execution limits
+
+The [first execution path](../src/compose/stack.rs) accepts local, verified `linux/arm64` layouts, `pull_policy: never` and the internal default network. Each service runs its image command as `1000:1000`. Optional settings include service aliases, loopback TCP publication, `/tmp` or `/data` temporary storage, a managed volume at `/data` and a read-only checkout directory at `/source`. Pre-create named volumes and declare their formats. Two selected services cannot use the same managed volume. NativeBuild applies the fixed runtime limits shown in the review.
+
+`service_started` requires a running guest. `service_healthy` requires an explicit Node HTTP probe. `service_completed_successfully` requires an explicit one-shot job. Arbitrary probes, environment injection, command overrides, build requests and automatic restarts remain blocked. The coordinator can limit retries, but the Apple adapter never retries a failed job or emulates an ongoing Compose restart policy.
+
+[Parallel startup](../src/runtime/lifecycle/stack/parallel.rs) uses one scheduler admission per service. Workers can stage separate private image copies, boot guests and wait for readiness concurrently. Network ownership, image import and guest creation remain serialized. Concurrent readers and writers share the checkout file lock and synchronize registry snapshots and updates. Workers release the checkout lock when the last active start finishes. Queued work holds no registry lock. A failed worker signals its siblings before releasing its permit. Rollback begins after all workers return.
+
+The [runtime adapter](../src/runtime/lifecycle/stack.rs) binds membership to the checkout, ordered file selection, service approval, role and dependencies. A separate attempt identifier limits rollback to newly created resources. A dispatched migration leaves a record until an explicitly approved `down`. This prevents a lost response or a later service failure from silently replaying the job. Inspect the database before clearing an uncertain outcome. Teardown retains named volume data. It requires the matching configuration and local inputs.
+
+The [replacement controller](../src/runtime/lifecycle/stack/replace.rs) records the active service and recovery stage in one atomic registry write. During `preparing` the old guest owns the name. [Apple reserves aliases even when a guest stops](upstream.md#apple-container-networking). After a verified stop, `releasing` permits deletion of that guest while retaining its image. During `testing` the candidate may start. If readiness fails, recovery releases the candidate's aliases before `restoring` the previous service. Recovery can recreate the guest only when the journal authorizes it. Older journals retain their original limits. Temporary data is lost.
+
+Only a final readiness check permits `retiring`. Recovery then verifies the committed candidate, reconciles its claim, removes obsolete resources and reports a stopped or unhealthy guest even when cleanup succeeds. An unverifiable identity blocks cleanup.
 
 ## D8 · Publish, verify, and migrate
 
 ### NB-43 · Transfer images by digest
 
-- [ ] Add `nativebuild pull` and `nativebuild push` using the [OCI Distribution Specification](https://github.com/opencontainers/distribution-spec/blob/main/spec.md). Resolve tags to digests, verify each transfer, and recheck the remote manifest. Require explicit permission for each publication destination and tag. Use scoped credentials from the platform credential store or CI secret provider.
-- [ ] **Unit** — Test expired credentials, forbidden destinations, moved tags, interrupted uploads, changed digests, and secret redaction. Keep registry authentication separate from build context and shared caches.
-- [ ] **Live** — Push to a disposable registry, pull into an empty store, and boot the exact digest. Retry an interrupted upload and reject a mismatched layer. A build, file save, or failed approval must publish nothing.
-- [ ] **Measure** — Compare transfer time and bytes with a direct OCI client against the same registry. Investigate median overhead above 10%. Require zero repeated blob uploads when the registry confirms that the layers exist.
+**28 December 2026 · Local candidate.** Both commands pass [nine checks](../tests/check_registry.py) against a disposable local registry with injected faults. They run on the host only and have no MCP tool. A guest also [booted the exact digest](benchmarks.md#registry-boot-image-latency-sessions-and-desktop-idle-use) pulled from a disposable registry. On localhost a pull of 80 MiB took 62% to 76% longer than `crane`, and a push about 3.5 times as long. That is mostly verification. A public registry and a real keychain item are untested.
+
+- [x] Add `nativebuild pull` and `nativebuild push` using the [OCI Distribution Specification](https://github.com/opencontainers/distribution-spec/blob/main/spec.md). Resolve tags to digests, verify each transfer, and recheck the remote manifest. Require explicit permission for each publication destination and tag. Use scoped credentials from the platform credential store or CI secret provider.
+- [x] **Unit** — Test expired credentials, forbidden destinations, moved tags, interrupted uploads, changed digests, and secret redaction. Keep registry authentication separate from build context and shared caches.
+- [x] **Live** — Push to a disposable registry, pull into an empty store, and boot the exact digest. Retry an interrupted upload and reject a mismatched layer. A build, file save, or failed approval must publish nothing.
+- [x] **Measure** — Compare transfer time and bytes with a direct OCI client against the same registry. Investigate median overhead above 10%. Require zero repeated blob uploads when the registry confirms that the layers exist.
 
 ### NB-44 · Verify Linux CI and release parity
 
+**28 December 2026 · Workflow written, not run on hosted CI.** The [Linux workflow](../.github/workflows/linux-images.yml) runs the Rust tests on native ARM64 and AMD64 workers. It then builds both fixtures with Docker Buildx and with NativeBuild on standalone BuildKit. [`linux_images.py`](../tests/ci/linux_images.py) runs each image, checks that the smoke test detects a wrong architecture and writes a report. [`ci_parity.py`](../tools/ci_parity.py) compares the two reports and applies the rejection rules below. It reports the time difference but does not fail on it.
+
+A local ARM64 rehearsal in disposable Linux containers passed 437 Rust tests and reached parity on both fixtures. It used Podman inside a container, so its times say nothing about hosted speed. AMD64, signing, provenance, scans, promotion and the reference pipeline of a real project remain open.
+
 - [ ] Add a headless workflow for native Linux workers and pin toolchain, base image, and target platform. Use a Docker-independent runtime on each required CI architecture. Retain the current pipeline while comparing results. Keep artifact signing, provenance, scans, software bills of materials, and release approvals.
-- [ ] **Unit** — Reject missing checks, unsigned required artifacts, mismatched targets, and test reports from a different source or image. Keep platform results separate.
+- [x] **Unit** — Reject missing checks, unsigned required artifacts, mismatched targets, and test reports from a different source or image. Keep platform results separate.
 - [ ] **Live** — Run the complete reference workflows on Linux ARM64 and native AMD64 where required. Compare tests, skips, migrations, restarts, routes, assets, and health responses. Inject a known failure. Check that the verified digest is the one promoted in a disposable deployment rehearsal. An emulated run cannot qualify a native target.
 - [ ] **Measure** — Compare paired CI times from checkout to verified artifact, including transfer and cleanup. Investigate median regressions above 5%. Require identical coverage and failure detection. Record any unavailable worker as pending.
 
@@ -153,7 +207,9 @@ Changing a production pipeline is a separate decision. Follow the [rollout rules
 
 ### NB-45 · Prove Docker can be removed
 
-- [ ] Produce a per-project migration report with every required build, service, script, test, platform, image, port, volume, and credential source. Map each dependency to a verified replacement. List unsupported behavior, the prior command, the restore point, and the owner of the migration decision.
+**28 December 2026 · Report only.** `python3 -B tools/migration_report.py PROJECT --draft` prints an empty decision file from the [offline inventory](#nb-34--explain-every-dependency). Fill in the replacement, evidence, prior command, restore point and owner for each task. Then pass the file with `--decisions`. The command fails while a task is unmapped, a decision is stale or a Docker call remains. It cannot check that the evidence is true. A complete map leaves `docker_free` at `null` because only the live rehearsal can prove it. The [tests](../tests/test_migration_report.py) seed each Docker dependency below. Provider removal waits for the rehearsal. An [hour of native mixed work](benchmarks.md#one-hour-of-mixed-work-with-the-static-scheduler) passed with the static scheduler, without a Docker reference or VM.
+
+- [x] Produce a per-project migration report with every required build, service, script, test, platform, image, port, volume, and credential source. Map each dependency to a verified replacement. List unsupported behavior, the prior command, the restore point, and the owner of the migration decision.
 - [ ] Once all required profiles qualify, remove Docker provider selection, socket discovery, and Docker-specific setup from the default distribution and CI jobs. Keep the previous release available for rollback. Move Docker comparisons to an isolated reference harness so routine tests can run on a clean installation.
 - [ ] **Unit** — Seed references to `docker`, `docker-compose`, Buildx, credential helpers, a remote Docker host, and a mounted engine socket. Each unresolved dependency must fail qualification. Test restore after an interrupted switch.
 - [ ] **Live** — Complete the clean-machine rehearsal below for both fixtures and each target profile. Verify an upgrade and a rollback. Require zero Docker invocations, socket connections, hidden remote Docker workers, skipped checks, data loss, and orphaned services.

@@ -1,7 +1,8 @@
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::process::{Command, Output};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, Command, Output, Stdio};
 use tempfile::{tempdir, TempDir};
 
 struct Project(TempDir);
@@ -76,6 +77,26 @@ impl Project {
             .args(["verify", "app", "--repeat", count, "--approve", approval])
             .output()
             .unwrap()
+    }
+
+    fn review(&self, options: &[&str]) -> (Child, String) {
+        let expected = self.json(&[&["inspect", "app"][..], options].concat());
+        let mut child = self
+            .cli()
+            .args(["verify", "app", "--approve", "-"])
+            .args(options)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), expected);
+        let token = expected["tasks"]["verify"]["approval"].as_str().unwrap();
+        (child, token.to_owned())
     }
 
     fn event(&self, status: &str) -> Value {
@@ -376,4 +397,244 @@ fn rejects_ambiguous_or_unsupported_contracts_and_existing_evidence() {
         fs::remove_file(project.0.path().join("app").join(path)).unwrap();
     }
     project.event("passed");
+}
+
+#[test]
+fn workflow_worker_count_requires_explicit_approval() {
+    let project = Project::new();
+    project.script(r#"console.log("workers", process.env.NATIVEBUILD_WORKERS ?? "unset");"#);
+    let ordinary = project.approval();
+    let out = project.run(&ordinary);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "workers unset");
+    let plan = project.json(&["inspect", "app", "--workers", "2"]);
+    let task = &plan["tasks"]["verify"];
+    assert_eq!(task["workflow"]["workers"], 2);
+    let token = task["approval"].as_str().unwrap();
+    let verify = |workers, approval| {
+        project
+            .cli()
+            .args(["verify", "app", "--workers", workers, "--approve", approval])
+            .output()
+            .unwrap()
+    };
+    for rejected in [
+        verify("2", &ordinary),
+        verify("1", token),
+        project.run(token),
+        project.repeat("2", token),
+    ] {
+        assert!(
+            !rejected.status.success() && rejected.stdout.is_empty(),
+            "{rejected:?}"
+        );
+    }
+    let out = verify("2", token);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "workers 2");
+
+    for invalid in [
+        vec!["--workers", "0"],
+        vec!["--workers", "5"],
+        vec!["--workers", "2", "--repeat", "2"],
+        vec!["--workers", "2", "--containers"],
+    ] {
+        assert!(!project
+            .cli()
+            .args(["inspect", "app"])
+            .args(invalid)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+    project.write("package.json", r#"{"scripts":{"test":"node b.mjs"}}"#);
+    assert!(!project
+        .cli()
+        .args(["inspect", "app", "--workers", "2"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+}
+
+#[test]
+fn workflow_workers_respect_parent_and_stage_caps() {
+    let project = Project::new();
+    project.scheduled();
+    for task in ["verify", "test", "integration"] {
+        project.write(
+            "nativebuild.json",
+            &json!({"tasks":{task:{"max_workers":2}}}).to_string(),
+        );
+        for workers in ["3", "2"] {
+            let plan = project.json(&["inspect", "app", "--workers", workers]);
+            let token = plan["tasks"]["verify"]["approval"].as_str().unwrap();
+            let out = project
+                .cli()
+                .args([
+                    "run",
+                    "app",
+                    "verify",
+                    "--workers",
+                    workers,
+                    "--approve",
+                    token,
+                ])
+                .output()
+                .unwrap();
+            if workers == "3" {
+                assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+                assert!(
+                    String::from_utf8_lossy(&out.stderr).contains("configured maximum"),
+                    "{out:?}"
+                );
+            } else {
+                assert!(out.status.success(), "{out:?}");
+                let event = &project.json(&["history", "app"])[0];
+                assert_eq!(event["details"]["requested_workers"], 2);
+                assert_eq!(event["details"]["effective_workers"], 2);
+                assert_eq!(event["details"]["workflow_result"], proof());
+            }
+            assert_eq!(project.json(&["queue", "--json"])["requests"], json!([]));
+        }
+    }
+}
+
+#[test]
+fn inline_review_waits_for_the_displayed_digest_before_admission() {
+    for options in [&[][..], &["--workers", "2"], &["--repeat", "2"]] {
+        let project = Project::new();
+        project.scheduled();
+        let (mut child, digest) = project.review(options);
+        assert!(child.try_wait().unwrap().is_none());
+        assert_eq!(
+            fs::read_dir(project.0.path().join("state"))
+                .unwrap()
+                .count(),
+            1
+        );
+        writeln!(child.stdin.take().unwrap(), "{digest}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let events: Vec<Value> = serde_json::Deserializer::from_slice(&out.stdout)
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["status"], "running");
+        assert_eq!(events[1]["status"], "passed");
+        assert_eq!(events[1]["details"]["workflow_result"], proof());
+        assert_eq!(project.json(&["queue", "--json"])["requests"], json!([]));
+    }
+}
+
+#[test]
+fn inline_review_rejects_bad_input_and_stale_grants() {
+    let project = Project::new();
+    let token = project.approval();
+    for input in [
+        String::new(),
+        "yes\n".into(),
+        token.clone(),
+        format!("{token} \n"),
+        format!("{}\n", "0".repeat(64)),
+    ] {
+        let (mut child, _) = project.review(&[]);
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert_eq!(
+            fs::read_dir(project.0.path().join("state"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+    for approve_new in [true, false] {
+        let (mut child, digest) = project.review(&[]);
+        project.write(
+            "a.mjs",
+            if approve_new {
+                "export const a=1;"
+            } else {
+                "export const a=2;"
+            },
+        );
+        let grant = if approve_new {
+            project.approval()
+        } else {
+            digest
+        };
+        writeln!(child.stdin.take().unwrap(), "{grant}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    }
+}
+
+#[test]
+fn a_named_verify_task_accepts_the_same_inline_review() {
+    let project = Project::new();
+    let named = |options: &[&str], input: &str| {
+        let mut child = project
+            .cli()
+            .args(["run", "app", "verify", "--approve", "-"])
+            .args(options)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // An option error can close stdin before the write.
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        child.wait_with_output().unwrap()
+    };
+    for options in [&[][..], &["--workers", "2"]] {
+        let plan = project.json(&[&["inspect", "app"][..], options].concat());
+        let digest = plan["tasks"]["verify"]["approval"].as_str().unwrap();
+        let out = named(options, &format!("{digest}\n"));
+        assert!(out.status.success(), "{out:?}");
+        let events: Vec<Value> = serde_json::Deserializer::from_slice(&out.stdout)
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0], plan);
+        assert_eq!(events[2]["status"], "passed");
+        assert_eq!(events[2]["details"]["workflow_result"], proof());
+    }
+    let digest = project.approval();
+    let runs = project.json(&["history", "app"]);
+    // The unqualified digest must not authorize another worker budget.
+    assert!(!named(&["--workers", "2"], &format!("{digest}\n"))
+        .status
+        .success());
+    for options in [
+        &["--port", "3000"][..],
+        &["--incremental"],
+        &["--changed", "a.mjs"],
+    ] {
+        let out = named(options, &format!("{digest}\n"));
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    }
+    assert_eq!(project.json(&["history", "app"]), runs);
+}
+
+#[test]
+fn inline_review_requires_a_v1_workflow() {
+    let project = Project::new();
+    let out = project
+        .cli()
+        .args(["verify", "app", "--approve", "-", "--threads"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    project.write("package.json", r#"{"scripts":{"test":"node b.mjs"}}"#);
+    let out = project.run("-");
+    assert!(!out.status.success() && out.stdout.is_empty());
 }

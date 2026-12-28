@@ -50,12 +50,23 @@ fn directory(path: &Path) -> R<()> {
     Ok(())
 }
 
-pub(crate) fn tool_identity(tools: &[&Path]) -> R<String> {
-    let mut hash = Sha256::new();
-    for tool in tools {
-        let path = tool.canonicalize()?;
-        let meta = path.metadata()?;
-        hash.update(Sha256::digest(path.as_os_str().as_encoded_bytes()));
+struct ToolStamp {
+    path_hash: [u8; 32],
+    meta: fs::Metadata,
+}
+
+impl ToolStamp {
+    fn read(path: &Path) -> R<Self> {
+        let path = path.canonicalize()?;
+        Ok(Self {
+            path_hash: Sha256::digest(path.as_os_str().as_encoded_bytes()).into(),
+            meta: path.metadata()?,
+        })
+    }
+
+    fn update(&self, hash: &mut Sha256) {
+        let meta = &self.meta;
+        hash.update(self.path_hash);
         hash.update(meta.dev().to_le_bytes());
         hash.update(meta.ino().to_le_bytes());
         hash.update(meta.len().to_le_bytes());
@@ -64,7 +75,35 @@ pub(crate) fn tool_identity(tools: &[&Path]) -> R<String> {
         hash.update(meta.ctime().to_le_bytes());
         hash.update(meta.ctime_nsec().to_le_bytes());
     }
+}
+
+pub(crate) fn tool_identity(tools: &[&Path]) -> R<String> {
+    let mut hash = Sha256::new();
+    for tool in tools {
+        ToolStamp::read(tool)?.update(&mut hash);
+    }
     Ok(format!("{:x}", hash.finalize()))
+}
+
+// Share filesystem reads only while constructing one set of application plans.
+// Approval still hashes the entire ordered list, including repeated tools.
+#[derive(Default)]
+pub(crate) struct PlanTools(std::collections::BTreeMap<PathBuf, ToolStamp>);
+
+impl PlanTools {
+    pub fn identity(&mut self, tools: &[PathBuf]) -> R<String> {
+        let mut hash = Sha256::new();
+        for path in tools {
+            if let Some(stamp) = self.0.get(path) {
+                stamp.update(&mut hash);
+            } else {
+                let stamp = ToolStamp::read(path)?;
+                stamp.update(&mut hash);
+                self.0.insert(path.clone(), stamp);
+            }
+        }
+        Ok(format!("{:x}", hash.finalize()))
+    }
 }
 
 pub(crate) fn key(project: &str, work: &Path, node: &Path, compiler: &Path) -> R<String> {
@@ -164,7 +203,44 @@ impl Cache {
         self.local.exists()
     }
 
+    pub(crate) fn compiler_bytecode(&self) -> R<PathBuf> {
+        let owner = unsafe { nix::libc::geteuid() };
+        let trusted = |meta: &fs::Metadata| meta.uid() == owner && meta.mode() & 0o022 == 0;
+        let parent = self.saved.parent().unwrap();
+        for path in [parent.parent().unwrap(), parent] {
+            let meta = path.symlink_metadata()?;
+            if !meta.is_dir() || !trusted(&meta) {
+                return Err("Expected a trusted compiler state directory".into());
+            }
+        }
+
+        let root = self.saved.with_extension("node");
+        directory(&root)?;
+        let meta = root.symlink_metadata()?;
+        if meta.uid() != owner || meta.mode() & 0o077 != 0 {
+            return Err("Expected a private compiler bytecode directory".into());
+        }
+        let mut dirs = vec![root.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let meta = entry.metadata()?;
+                if !trusted(&meta) || !(meta.is_dir() || meta.is_file() && meta.nlink() == 1) {
+                    return Err("Untrusted entry in compiler bytecode cache".into());
+                }
+                if meta.is_dir() {
+                    dirs.push(entry.path());
+                }
+            }
+        }
+        Ok(root)
+    }
+
     pub fn publish(&self) -> R<()> {
+        self.publish_checked(|| Ok(true)).map(drop)
+    }
+
+    pub fn publish_checked(&self, ready: impl FnOnce() -> R<bool>) -> R<bool> {
         let _publish = trace::enter(Phase::Publish);
         if self.local.canonicalize()? != self.local {
             return Err("Workspace changed during typecheck".into());
@@ -176,8 +252,11 @@ impl Cache {
         build_info(&self.saved)?;
         let mut temp = NamedTempFile::new_in(dir)?;
         io::copy(&mut input, &mut temp)?;
+        if !ready()? {
+            return Ok(false);
+        }
         temp.persist(&self.saved)?;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -186,6 +265,34 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
     use tempfile::tempdir;
+
+    #[test]
+    fn application_plans_keep_tool_order_and_recheck_replacements() -> R<()> {
+        let root = tempdir()?;
+        let node = root.path().join("node");
+        let next = root.path().join("next");
+        fs::write(&node, "node")?;
+        fs::write(&next, "one")?;
+        let mut plans = PlanTools::default();
+        let build = [node.clone(), next.clone()];
+        let verify = [node.clone(), next.clone(), next.clone()];
+        assert_eq!(plans.identity(&build)?, tool_identity(&[&node, &next])?);
+        let approved = plans.identity(&verify)?;
+        assert_eq!(approved, tool_identity(&[&node, &next, &next])?);
+        assert_ne!(approved, plans.identity(&build)?);
+        assert_ne!(
+            approved,
+            plans.identity(&[next.clone(), node.clone(), next.clone()])?
+        );
+
+        let replacement = root.path().join("replacement");
+        fs::write(&replacement, "two")?;
+        fs::rename(replacement, &next)?;
+        let current = tool_identity(&[&node, &next, &next])?;
+        assert_ne!(current, approved);
+        assert_eq!(PlanTools::default().identity(&verify)?, current);
+        Ok(())
+    }
 
     #[test]
     fn copies_are_private_and_publication_replaces_atomically() -> R<()> {
@@ -204,6 +311,11 @@ mod tests {
         assert_eq!(fs::read_to_string(&second.local)?, "initial");
         fs::write(&second.local, "later")?;
         assert_eq!(fs::read_to_string(&first.saved)?, "initial");
+        assert!(!second.publish_checked(|| Ok(false))?);
+        assert!(second
+            .publish_checked(|| Err("Stale snapshot".into()))
+            .is_err());
+        assert_eq!(fs::read_to_string(&first.saved)?, "initial");
         let old = File::open(&first.saved)?;
         second.publish()?;
         assert_eq!(io::read_to_string(old)?, "initial");
@@ -211,6 +323,59 @@ mod tests {
         assert_eq!(fs::read_to_string(&first.local)?, "initial");
         let other = tempdir()?;
         assert!(!prepare(other.path(), "b")?.local.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn compiler_bytecode_is_private_and_keyed_like_build_info() -> R<()> {
+        let state = tempdir()?;
+        let work = tempdir()?;
+        let tool = std::env::current_exe()?;
+        let prepare = |project| Cache::prepare(state.path(), project, work.path(), &tool, &tool);
+        let first = prepare("a")?;
+        let root = first.compiler_bytecode()?;
+        assert_eq!(root.symlink_metadata()?.mode() & 0o077, 0);
+        let version = root.join("version");
+        fs::create_dir(&version)?;
+        fs::write(version.join("abcd"), "bytecode")?;
+        fs::write(work.path().join("changed.ts"), "new source")?;
+        assert_eq!(prepare("a")?.compiler_bytecode()?, root);
+        assert_ne!(prepare("b")?.compiler_bytecode()?, root);
+        fs::write(work.path().join("tsconfig.json"), "{}")?;
+        assert_ne!(prepare("a")?.compiler_bytecode()?, root);
+        assert!(!first.saved.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn compiler_bytecode_rechecks_ancestors_and_refuses_unsafe_entries() -> R<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = tempdir()?;
+        let outside = tempdir()?;
+        let work = tempdir()?;
+        let tool = std::env::current_exe()?;
+        let cache = Cache::prepare(state.path(), "a", work.path(), &tool, &tool)?;
+        let root = cache.compiler_bytecode()?;
+        let version = root.join("version");
+        fs::create_dir(&version)?;
+        let file = version.join("abcd");
+        let external = outside.path().join("file");
+        fs::write(&external, "external")?;
+        fs::hard_link(&external, &file)?;
+        assert!(cache.compiler_bytecode().is_err());
+        fs::remove_file(&file)?;
+        fs::write(&file, "bytecode")?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o666))?;
+        assert!(cache.compiler_bytecode().is_err());
+        fs::remove_file(&file)?;
+        for path in [&version, &root, root.parent().unwrap()] {
+            fs::remove_dir(path)?;
+            symlink(outside.path(), path)?;
+            assert!(cache.compiler_bytecode().is_err());
+            fs::remove_file(path)?;
+        }
+        assert_eq!(fs::read_dir(outside.path())?.count(), 1);
         Ok(())
     }
 

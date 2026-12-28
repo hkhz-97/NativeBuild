@@ -22,11 +22,24 @@ if sys.platform == "darwin":
     from process_usage import measure, usage
 
 
-def timed(command, env, *, cwd=None, feedback=b"reader POST /books "):
+def timed(command, env, *, cwd=None, feedback=b"reader POST /books ", reply=None):
     # Time the first complete result line, then validate the work after exit.
     begin = time.monotonic_ns()
-    with subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as job:
+    with subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE if reply else None,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as job:
         try:
+            if reply:
+                report = bytearray()
+                while not report.endswith(b"\n"):
+                    left = 15 - (time.monotonic_ns() - begin) / 1e9
+                    require(left > 0 and select.select([job.stdout], [], [], left)[0],
+                            "No inspection before deadline")
+                    data = os.read(job.stdout.fileno(), 4096)
+                    require(data and len(report) + len(data) <= 1024 * 1024, "Invalid inspection")
+                    report.extend(data)
+                job.stdin.write(reply(report))
+                job.stdin.flush()
+                approved = time.monotonic_ns()
             prefix = bytearray()
             while True:
                 left = 15 - (time.monotonic_ns() - begin) / 1e9
@@ -47,8 +60,11 @@ def timed(command, env, *, cwd=None, feedback=b"reader POST /books "):
                     job.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     job.kill()
-    return dict(returncode=job.returncode, stdout=out.decode(), stderr=(prefix + tail).decode(),
-                feedback_ms=(received - begin) / 1e6, wall_ms=(end - begin) / 1e6)
+    result = dict(returncode=job.returncode, stdout=out.decode(), stderr=(prefix + tail).decode(),
+                  feedback_ms=(received - begin) / 1e6, wall_ms=(end - begin) / 1e6)
+    if reply:
+        result["inspection_ms"] = (approved - begin) / 1e6
+    return result
 
 
 def run(plan, reference, seen, sample=False):
@@ -79,6 +95,10 @@ def run(plan, reference, seen, sample=False):
 
 def paired(runs, field):
     changes = [100 * (b[field] / a[field] - 1) for a, b in zip(*(runs[name] for name in VARIANTS))]
+    return paired_summary(changes)
+
+
+def paired_summary(changes):
     result = distribution(changes)
     if len(changes) >= 20:
         rng = random.Random(31)

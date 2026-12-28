@@ -12,6 +12,7 @@ import time
 from measure_phase_b import line, running
 from measure_pilot import Trial, check_ports
 from measure_repeat import RepeatTrial
+from measure_speed import SpeedTrial
 
 TEST_CALL = "await group.suite.test(group.request);"
 FAULT = 'assert.fail("broken");'
@@ -24,8 +25,6 @@ def failing_reference(trial):
     result = subprocess.run(cmd, cwd=trial.project, env=trial.env, capture_output=True,
                             text=True, timeout=15)
     assert result.returncode and "broken" in result.stderr
-    states = sorted(json.loads(p.read_text())["state"] for p in trial.queue.glob("jobs/*.json"))
-    assert states == ["failed", "passed"]
     assert not list(trial.project.glob("workflow-*"))
     check_ports(result.stderr)
     trial.drained()
@@ -45,7 +44,7 @@ def isolated(trial):
     env = dict(trial.env, NATIVEBUILD_MEASURE_SCHEDULER="1")
     run = subprocess.run([*sandbox, *cmd], cwd=trial.project, env=env, capture_output=True,
                          text=True, timeout=15, check=True)
-    trial.record(vars(run), task, set())
+    trial.record(vars(run), task)
     print("PASS one grant, one Node entry point, all other executables denied")
 
 
@@ -53,6 +52,11 @@ def failures(trial):
     restart = "for (const group of groups) await group.start(2);"
     cases = [
         ("migration", "PRAGMA user_version = 1", "PRAGMA user_version = 0", "failed", 1),
+        ("bad status", "return res.end(JSON.stringify({ generation, version }))",
+         "return res.writeHead(500).end(JSON.stringify({ generation, version }))", "failed", 1),
+        ("truncated response", "return res.end(JSON.stringify({ generation, version }))",
+         'return res.writeHead(200, {"Content-Length": 200, Connection: "close"}).end(JSON.stringify({ generation, version }))',
+         "failed", 1),
         ("service loss", restart, restart + "\n  await groups[0].stop();", "failed", 4),
         ("test failure", TEST_CALL, FAULT, "failed", 4),
         ("worker loss", 'new URL("./worker.mjs"', 'new URL("./absent.mjs"', "failed", 4),
@@ -76,6 +80,36 @@ def failures(trial):
         trial.drained()
         print(f"PASS {name} reported as {status} and cleaned up")
     script.write_text(trial.source)
+
+
+def check_export_order(trial):
+    worker = trial.project / "worker.mjs"
+    original = worker.read_text()
+    start = "const db = new DatabaseSync"
+    assert original.count(start) == 1
+    worker.write_text(original.replace(start, 'console.error("worker read");\n' + start))
+    script = trial.project / "workflow.mjs"
+    delayed = 'if (group === groups[0]) await new Promise(resolve => setTimeout(resolve, 3150));\n'
+    for edit, expected in ((FAULT, 0), (delayed + TEST_CALL + '\n    console.error("test passed");', 2)):
+        script.write_text(trial.source.replace(TEST_CALL, edit))
+        cmd, _ = trial.command()
+        result = subprocess.run(cmd, env=trial.env, text=True, capture_output=True, timeout=15)
+        assert (result.returncode == 0) == bool(expected)
+        observed = [line for line in result.stderr.splitlines() if line in ("worker read", "test passed")]
+        assert observed == ["test passed"] * expected + ["worker read"] * expected, observed
+        assert result.stderr.splitlines().count("workflow prepared 2 workers") == 1
+        check_ports(result.stderr)
+        trial.drained()
+    script.write_text(trial.source)
+    worker.write_text(original.replace(start, 'await new Promise(r => setTimeout(r, 12000));\n' + start))
+    cmd, _ = trial.command()
+    result = subprocess.run(cmd, env=trial.env, text=True, capture_output=True, timeout=9)
+    assert result.returncode and "ABORT_ERR" in result.stderr
+    assert json.loads(result.stdout.splitlines()[-1])["status"] == "failed"
+    check_ports(result.stderr)
+    trial.drained()
+    worker.write_text(original)
+    print("PASS prepared workers wait for slow tests and time out during stalled exports")
 
 
 def cancel_and_drain(trial):
@@ -111,28 +145,31 @@ def cancel_and_drain(trial):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--herdr-ci", type=Path, required=True)
     args = parser.parse_args()
     if not __debug__ or sys.platform != "darwin":
         parser.error("Use macOS with Python assertions enabled")
     args.binary = args.binary.resolve(strict=True)
-    args.herdr_ci = args.herdr_ci.resolve(strict=True)
     with tempfile.TemporaryDirectory() as work:
         base = Path(work).resolve()
-        original = Trial(base / "original", args, "herdr-ci")
-        original.run()
-        failing_reference(original)
-        trial = Trial(base / "candidate", args, "static")
+        direct = Trial(base / "node", args.binary, "node")
+        before = direct.run()
+        failing_reference(direct)
+        trial = Trial(base / "candidate", args.binary, "static")
         isolated(trial)
         failures(trial)
         cancel_and_drain(trial)
+        workers = SpeedTrial(base / "workers", argparse.Namespace(binary=args.binary, workers=2, runtime=None),
+                             "candidate")
+        isolated(workers)
+        check_export_order(workers)
+        failures(workers)
+        cancel_and_drain(workers)
         batch = RepeatTrial(base / "batch", argparse.Namespace(binary=args.binary, count=3, runtime=None),
                             "candidate")
         isolated(batch)
         cancel_and_drain(batch)
-        original.run()
-        assert len(list(original.queue.glob("jobs/*.json"))) == 3
-        print("PASS original queue before switch and after drain with identical evidence")
+        assert direct.run()["output_sha256"] == before["output_sha256"]
+        print("PASS direct Node produced identical output before and after the scheduler checks")
 
 
 if __name__ == "__main__":

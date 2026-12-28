@@ -241,7 +241,7 @@ fn policy_changes_timeout_and_queue_cancel_never_start_a_run() {
     let home = tmp.path();
     let project = build_root("throw Error('must never execute')");
     let lock = fs::File::create(home.join("heavy.lock")).unwrap();
-    for action in ["cancel", "timeout", "policy", "tool"] {
+    for action in ["cancel", "timeout", "policy", "tool", "repository"] {
         let policy = home.join("config.json");
         fs::write(
             &policy,
@@ -282,6 +282,10 @@ fn policy_changes_timeout_and_queue_cancel_never_start_a_run() {
                 fs::copy("/bin/sh", &node).unwrap();
                 lock.unlock().unwrap();
             }
+            "repository" => {
+                fs::create_dir(project.path().join(".git")).unwrap();
+                lock.unlock().unwrap();
+            }
             _ => {}
         }
         let out = child.wait_with_output().unwrap();
@@ -293,7 +297,9 @@ fn policy_changes_timeout_and_queue_cancel_never_start_a_run() {
         );
         let error = String::from_utf8_lossy(&out.stderr);
         match action {
-            "policy" => assert!(error.contains("policy or worktree changed"), "{error}"),
+            "policy" | "repository" => {
+                assert!(error.contains("policy or worktree changed"), "{error}")
+            }
             "tool" => assert!(error.contains("tool changed"), "{error}"),
             "timeout" => assert!(error.contains("timeout"), "{error}"),
             _ => {}

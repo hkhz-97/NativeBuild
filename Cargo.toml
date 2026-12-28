@@ -10,8 +10,15 @@ sha2 = "0.10"
 tar = {version = "0.4", default-features = false}
 clap = { version = "4.6", features = ["derive"] }
 signal-hook = "0.3"
-nix = { version = "0.32", features = ["signal", "process"] }
+nix = { version = "0.32", features = ["fs", "signal", "process"] }
 rusqlite = "0.37"
 tempfile = "3"
 flate2 = "1"
 regex = "1"
+saphyr-parser = "0.4.1"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+notify = "8.2.0"

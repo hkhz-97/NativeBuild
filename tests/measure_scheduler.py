@@ -113,7 +113,8 @@ def record(result, scenario, variant, pair, env, expected):
     if row["remaining_snapshots"]:
         errors.append("Snapshot left after exit")
     if scenario == "full" and sys.platform == "darwin":
-        row.update(samples=result["samples"], usage=usage(result["samples"]))
+        row.update(samples=result["samples"], missed_samples=result["missed_samples"],
+                   usage=usage(result["samples"]))
         if not result["samples"]:
             errors.append("No live resource samples")
     build = scenario in ("short", "full")
@@ -155,7 +156,8 @@ def summarize(rows):
         report["children"] = sum(t["children"] for t in traces)
     if "samples" in rows[0]:
         samples = [s for row in rows for s in row["samples"]]
-        report.update(sample_count=len(samples), usage=usage(samples))
+        report.update(sample_count=len(samples), missed_samples=sum(r["missed_samples"] for r in rows),
+                      usage=usage(samples))
     return report
 
 
@@ -167,18 +169,33 @@ def qualify(args, delta, failed):
     return "over_budget" if delta > 1 else "within_budget"
 
 
-def paired_admission(runs):
+def paired_builds(runs):
     # The first binary alternates, so pair by ID even when a trace is missing.
-    report = {}
     for scenario in ("short", "full"):
         pairs = {}
         for row in runs:
             if row["scenario"] == scenario and not row["errors"] and "trace" in row:
-                pairs.setdefault(row["pair"], {})[row["variant"]] = row["trace"]["admission_ns"]
-        values = [pair["candidate"] - pair["baseline"] for pair in pairs.values()
-                  if "candidate" in pair and "baseline" in pair]
-        if values:
-            report[scenario] = distribution(values)
+                pairs.setdefault(row["pair"], {})[row["variant"]] = row
+        complete = [(pair["baseline"], pair["candidate"]) for pair in pairs.values()
+                    if "candidate" in pair and "baseline" in pair]
+        if complete:
+            yield scenario, complete
+
+
+def paired_admission(runs):
+    return {scenario: distribution(after["trace"]["admission_ns"] - before["trace"]["admission_ns"]
+                                   for before, after in pairs)
+            for scenario, pairs in paired_builds(runs)}
+
+
+def paired_wall_ms(runs):
+    report = {}
+    for scenario, pairs in paired_builds(runs):
+        wall = [after["wall_ms"] - before["wall_ms"] for before, after in pairs]
+        execution = [(after["trace"]["execute_ns"] - before["trace"]["execute_ns"]) / 1e6
+                     for before, after in pairs]
+        report[scenario] = dict(wall=distribution(wall), execution=distribution(execution),
+                                outside_execution=distribution(w - e for w, e in zip(wall, execution)))
     return report
 
 
@@ -251,6 +268,7 @@ def compare(args, scratch):
                   full_overhead_percent=delta, verdict=verdict)
     if trace_baseline:
         report["added_admission_ns"] = paired_admission(runs)
+        report["paired_wall_ms"] = paired_wall_ms(runs)
     return report
 
 

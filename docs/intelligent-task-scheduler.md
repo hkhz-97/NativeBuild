@@ -2,7 +2,7 @@
 
 **Phase D3 · Scheduling, concurrency and resource management**
 
-NativeBuild should schedule builds and checks across local CLI processes, projects and worktrees without requiring Herdr. The scheduler should keep interactive feedback fast, protect the machine from overload and reduce the time from the first request to the last completed job. Every required check must still run.
+NativeBuild should schedule builds and checks across local CLI processes, projects and worktrees. The scheduler should keep interactive feedback fast, protect the machine from overload and reduce the time from the first request to the last completed job. Every required check must still run.
 
 The [NB-22 baseline](measurement-template.md#scheduler-baseline) measures the original single-slot implementation. The CLI supports an [opt-in static queue](#static-scheduling), a [read-only policy preview](#3-configuration) and [optional macOS measurements](#cpu-and-memory). See the [static scheduler benchmarks](measurement-template.md#static-scheduler-benchmarks) for the concurrency and memory trade-off. The queue supports [fair ordering and strict FIFO](#ordering-and-fairness). The [adaptive strategy](#cpu-and-memory) can defer work under CPU or memory pressure. The ticket numbers identify reviewable changes. They do not refer to published issues. [Phase D3](roadmap.md#d3--task-scheduling) can start on the current CLI while NB-21 remains open. The [containerization plan](containerization.md#d5--run-and-schedule-containers) extends admission to long-lived services and VM resources in NB-38. Desktop work starts at NB-15 after NB-21, NB-33, and NB-45 pass. Phase F remains the pilot.
 
@@ -147,7 +147,7 @@ Example project policy under that machine policy
 
 - `scheduler` shows machine settings. Defaults are `enabled: false`, the static strategy, four concurrent tasks, two per project, one heavy slot, one full check, normal priority and up to four workers. CPU and memory reserves default to zero. Adaptive workers default to off. Other defaults match the machine example. A reserve must leave at least one core or one MiB available. Percentages range from 1 through 100.
 - `project` shows caps for this checkout. Only `max_concurrent`, `max_heavy` and `max_full_checks` can be reduced here. Each inherits the smaller applicable limit. The project concurrency cap cannot exceed the machine's `max_per_project`. Full checks cannot exceed heavy capacity.
-- `task` shows the selected variant, its base task and any requested worker count. Define settings on the base task. For example, `test-threads` and `test-affected` inherit `test`. A worker count must fit both the 1 through 4 range and the selected cap. An omitted worker request stays null. A task may also specify a positive memory estimate within the available budget and unique exclusive resource names.
+- `task` shows the selected variant, its base task and any requested worker count. Define settings on the base task. For example, `test-threads`, `test-affected`, `test-files`, `test-files-in-place-compile-cache-threads`, `test-in-place`, `test-in-place-compile-cache`, `test-in-place-compile-cache-threads` and `test-in-place-compile-cache-threads-native-imports` inherit `test`. All in-place test variants reserve a heavy slot and hold the checkout lock during the test. Both file selection modes reserve a heavy slot. Only the isolated copy stages installed packages. A worker count must fit both the 1 through 4 range and the selected cap. An omitted worker request stays null. A task may also specify a positive memory estimate within the available budget and unique exclusive resource names.
 - Priority increases from `background` to `low`, `normal` and `high`. Machine `max_priority` bounds both project settings and the values accepted by the CLI preview. The project example requires an explicit machine allowance for `high`. The queue accepts `fair` or `fifo`.
 - `sources` identifies where each effective value came from. `machine_revision` and `project_revision` are SHA-256 digests of the exact file bytes, or null for a missing file. The preview reads both files afresh on each invocation.
 
@@ -216,6 +216,25 @@ Protection assumes active jobs eventually release their resources. A surviving w
 Use distinct keys for repository identity, canonical worktree, output path, compiler cache, database cluster, container project, local port and worker trust domain. A directory name supplied by project configuration is insufficient as proof of resource identity. Keep worktree identity separate from the existing project hash and cache keys.
 
 Acquire the whole claim set or none of it. Two different worktrees may run together when their output and service resources are independent. A database restart excludes all users of that cluster. A running preview retains its own resources. An isolated preview must remain responsive during unrelated checks.
+
+### Service reservations
+
+[Stack review](../README.md#start-independent-services-together) checks the selected services before dispatch. The upper bound in `runtime_slots` accounts for the requested workers, dependencies, machine worker cap and both machine and project heavy limits. Legacy execution, a named image-task exclusion, a one-shot job or a replacement limits startup to one slot. Adaptive review charges all persistent guests, at most one extra one-shot guest and one image task per startup slot. It reduces the slot count until that demand fits an otherwise idle machine. Each start still enters the ordinary queue, which checks current reservations and host pressure.
+
+Independent starts in the same approved operation can share the Apple worker and checkout keys. The [queue](../src/core/queue.rs) requires the same checkout and a matching private attempt identifier. Service, port, volume and operator keys remain exclusive. Another controller cannot join the group. The stack holds an operation lease across the graph. Only admitted workers share the registry lock. If the scheduler changes after review, subsequent parallel starts fail and the controller rolls back guests created by this attempt.
+
+[Apple services](../README.md#schedule-work-alongside-a-service) use one heavy `image` admission for staging, import, creation, boot and readiness. A queued start owns no resources. Admission reserves the worker, the checkout, any explicit keys and capacity for the guest in one scheduling decision. The startup client and its probes share this grant. A running service uses no concurrent, heavy or full-check slots. Native workflows keep their existing parent grant for all stages.
+
+[Persistent volumes](../README.md#keep-service-data-across-restarts) use the existing machine-wide `volume:NAME` key. Two services using the same volume name wait for each other even when their data lives in separate checkouts. Use distinct names for independent concurrent services. Stopping releases the scheduler claim. Before backup or data removal, remove all service records in the checkout that reference or reserve that volume. NativeBuild also checks retained claims if the service registry is missing.
+
+The [reservation table](../src/core/queue/service.rs) lives in the same private SQLite timeline as the queue. The controller records a durable reservation before issuing start. The scheduler counts an admitted startup and its matching durable reservation only once for the VM, including during restart. It also deduplicates VM identities when summing capacity. Current Apple instances each have their own VM. The shared-identity case has synthetic coverage only.
+
+- **Static scheduling** enforces slot limits and exclusive keys. A service can reserve a checkout database, a port, a volume name or a task's named key. These exclusions do not create or expose resources. Only clients using the same state directory and enabled scheduler participate.
+- **Adaptive scheduling** adds 2,000 millicores and 2,048 MiB per guest to the ordinary startup estimate. It rejects a request that cannot fit on an idle machine before import. The fixed VM limits remain reserved until shutdown. They are conservative estimates of capacity. Actual VM consumption is unmeasured. Without reliable host measurements, an existing VM counts as ongoing heavy work for pressure checks.
+- **Recovery** keeps the reservation if a client crashes, a probe fails or the runtime cannot establish ownership. A successful stop, verified removal or `container ps PROJECT` observing a stopped instance clears it. Queue recovery handles stale client leases independently. A process exiting outside NativeBuild may leave a reservation until the next inspection. No resident polling process runs.
+- **Diagnostics** show a separate `services` array in queue and scheduler status JSON only while reservations exist. The phase is `startup` for provisional capacity and `retained` once the durable claim exists. Neither phase is a health report. Use `container ps` for health. `queue explain` can include `blocking_services` alongside blocking request IDs.
+
+Upgrade every client sharing a state directory before relying on service accounting. Older clients can read the queue while ignoring the additional table. If upgrading with services already running, reconcile each checkout with `container ps PROJECT` first. The legacy heavy lock alone cannot enforce service exclusions. See the [offline tests and timing method](measurement-template.md#verify-service-scheduling).
 
 ### CPU and memory
 
@@ -291,25 +310,56 @@ A hard kill can leave unused snapshots or lock files behind. Detached services t
 
 Scheduled verification acquires one reservation from admission through cleanup. Its run ID doubles as `details.workflow_id`. The policy preview shows `task.workflow_stages`, and the run records the same ordered list in `details.workflow_stages`. The runner checks the actual stages from the approved snapshot against the reservation before running them. No child waits on the parent's slot or needs an environment variable to bypass admission.
 
-The parent keeps its priority and takes the union of all exclusive resources, the lowest applicable worker cap and a memory floor equal to the largest serial stage estimate. Database integration inherits both `integration` and `test` policies. The adaptive scheduler also respects the parent estimate. A stage can therefore prevent the whole workflow from starting even when a heavy slot is free.
+The parent keeps its priority and takes the union of all exclusive resources and the lowest applicable worker cap. Serial workflows use the largest stage estimate as their memory floor. Database integration inherits both `integration` and `test` policies. The adaptive scheduler also respects the parent estimate. A stage can therefore prevent the whole workflow from starting even when a heavy slot is free.
 
 | Workflow | Stages in execution order |
 | --- | --- |
 | SQLite web | `journey` → `routes` |
 | [Trusted workflow v1](workflow-pilot.md) | `migrate` → `ready` → `restart` → `test` → `worker` → `output` → `cleanup` |
+| [Trusted application preflight](../README.md#check-a-trusted-app-before-building) | `lint` → `test` alongside `typecheck` when eligible. Otherwise `lint` → `typecheck` → `test`. |
 | Application | `lint` → `typecheck` → `test` → `build` |
 | Application with database integration | `lint` → `typecheck` → `integration` → `build` |
 
 SQLite route checks run inside `verify`. Configure their requirements on `verify` itself. Only independently supported task names, such as `journey`, accept a separate policy.
 
-Keep the existing verification order initially. A later workflow planner may run independent stages together only when the project contract allows it. One example is preparing an isolated database while lint and unit tests run. Wait for route generation before building if both use the same output directory. Wait for the build, migrated database and required services before live tests.
+`preflight-in-place` inherits `verify` policy and the policies for lint, type checking and tests. Its approved stage list describes coverage. With `task.preflight_overlap` enabled, the scheduler counts two concurrent slots within the machine and repository limits, one heavy slot and one full-check slot. It holds the worktree and compiler claims under one request. The memory estimate combines the type check with the larger of lint and test. Static mode uses slot limits. Adaptive mode keeps serial execution and the ordinary resource checks.
+
+Overlap requires the static scheduler, at least two concurrent slots at both levels and no shared named claim between type checking and either live stage. If the policy allows overlap but the slots are busy, the workflow queues for both. With the scheduler off, the legacy heavy lock covers the serial run. The two-slot reservation is stored with the resource claims. Drain older CLI processes before sharing a queue with this version, since older clients count one slot per request.
+
+The private source copy holds generated declarations and compiler state. Lint and Vitest have separate temporary directories and share the locked live checkout sequentially. Vitest writes its JSON report outside the checkout. The request keeps child process groups under the parent lease, stops running siblings on failure or cancellation and rechecks the approved inputs before replacing saved compiler state. The workflow never publishes a build.
+
+Other verification workflows keep their existing order. A later workflow planner may run independent stages together only when the project contract allows it. One example is preparing an isolated database while lint and unit tests run. Wait for route generation before building if both use the same output directory. Wait for the build, migrated database and required services before live tests.
 
 Preserve error propagation, restart checks, migrations, worker health, test identities, skipped and pending counts, export validation and cleanup. A failed prerequisite must block dependent stages and leave them visibly pending or incomplete.
+
+### Opt-in live test rebalancing
+
+The [CLI example](../README.md#rebalance-live-test-files) uses `scheduler rebalance` to produce a file assignment for a project-owned runner. Planning is independent of queue admission and works with the scheduler disabled. The command cannot increase concurrency, start a process on a worker or authorize execution. The caller supplies the current split after applying its existing capacity limits. Only use ordinary lanes for files that can move between equivalent isolated workers.
+
+Read one version 1 request of at most 1 MiB from stdin. Use JSON objects with named fields. Unknown or repeated fields, malformed timings and invalid plans fail without returning a partial plan. Standard output contains the caller's file IDs on success. Keep the input and result private.
+
+| Field | Contract |
+| --- | --- |
+| `plan.scenario` | The file on the dedicated worker. It stays there for the entire parallel phase. |
+| `plan.lanes` | One to 64 ordered lists of ordinary file IDs, plus the separate scenario worker outside these lists. At least one ordinary file is required. Skip any empty list. |
+| `plan.serial` | Files to run alone after all parallel workers finish, in the supplied order. May be empty. |
+| `plan.together` | Optional disjoint groups of two or more ordinary files, listed in their existing order on the same lane. Each group moves as one unit. |
+| `history` | Optional successful observation of the original split. Supply `success`, `scenario`, `scenario_ms`, `serial` and `lanes`. Each ordinary lane carries `overhead_ms` and `files` as ordered `[id, duration_ms]` pairs. |
+
+Use unique nonempty IDs across scenario, ordinary and serial files. Relative paths work. Avoid absolute paths, empty components, traversal, backslashes, colons, leading dashes in components, surrounding whitespace and control characters. Resolve IDs against the runner's trusted inventory. Never interpolate them into a shell command.
+
+Timings are integer milliseconds. Each file and lane overhead fits an unsigned 32-bit value. Use a positive duration for the scenario. The earlier observation from a [timing replay](measurement-template.md#replay-live-test-timings) can also include `passed`, `started_ms`, `ready_ms`, `serial_ms` and `total_ms`. Omit optional clocks you did not measure. The planner checks the supplied total against measured stages and never uses serial time to favor either split.
+
+The [planner](../src/core/rebalance.rs) sorts whole groups by decreasing duration. Ties preserve declared group order, then the original order of single files. Each group goes to the least loaded ordinary worker including its launch cost. The first worker wins ties. Skipped workers contribute zero time. Both estimates include the concurrent scenario in the maximum. Neither includes the CLI call, setup, serial checks or final teardown.
+
+The response contains `version`, `plan`, `reason`, `before_ms` and `after_ms`. With `faster` the estimated parallel phase is strictly shorter. With `no_gain` the original assignment wins or ties, so both clocks describe the original. With `no_history`, `failed_history` or `history_mismatch` the current plan is returned unchanged with null estimates. A failed result or zero passing assertions cannot train the planner. Changed scenario or serial IDs, lane count, lane membership or file order invalidate history. File names alone cannot prove that the assertions are unchanged. The runner must still verify the actual results.
 
 ### Duplicate and superseded requests
 
 - A manual test request executes tests. An ordinary build executes the compiler. Existing explicit artifact reuse keeps its own approval and validation rules.
 - Each watcher owns a session and one pending generation. A newer approved snapshot replaces a queued generation in place, keeping its priority, request ID and age. The event's `details.watch` includes `session_id`, `generation`, `superseded_generation` and `superseded_request_id`. The last two are null when no pending input changed. Saves between observations can coalesce. An obsolete active check ends as cancelled with `details.superseded`. An explicit stop takes precedence.
+- `build-in-place` uses the heavy build policy and a separate approval. After admission the CLI must acquire the checkout directory lock. A conflict fails the request. This lock coordinates NativeBuild clients across state directories. External tools such as npm and Next dev servers do not participate.
+- The approved `build-reuse-compiler` variant keeps the ordinary build limits. Every admitted request produces its own compilation. A busy private compiler slot falls back to the current installation copy.
 - Concurrent `build-reuse` clients queue independently. A later client can reuse a finished artifact only after validation, with its own run ID and a reference to the publishing run. No clients share a running compiler. The following conditions apply to any future sharing of active work.
 - Permit sharing a build only as an explicit opt-in after validating the exact source, toolchain, dependencies, selected arguments, platform, relevant environment, trust domain and output contract. Keep a separate result and cancellation handle per requester.
 - Do not share database or live-test results. Cancelling a subscriber must leave an authorized shared execution running while another subscriber still needs it.
@@ -330,6 +380,7 @@ These controls apply to clients sharing `NATIVEBUILD_HOME`. Queue JSON and sched
 | `nativebuild stop RUN_ID` | Retain the existing stop operation for active work |
 | `nativebuild scheduler status [PROJECT]` | Show occupied slots, budgets and available capacity |
 | `nativebuild scheduler config [PROJECT]` | Preview limits and their sources without executing a task |
+| `nativebuild scheduler rebalance` | Plan ordinary live test groups from JSON on stdin without using the queue |
 | `nativebuild scheduler doctor [PROJECT]` | Diagnose ownership, locks, configuration and policy conflicts |
 
 The CLI applies `--priority`, `--queue-timeout SECONDS` and `--no-wait` to `run`, project and image `build`, `test`, `verify`, `watch` and `bench`. These options require an enabled scheduler. Priority changes require fair ordering and must respect both the stored and current machine ceiling. A change affects only a queued request and preserves its age. A timeout overrides `scheduler.queue.default_timeout_seconds` per admission, including a late promotion. The deadline bounds admission. After registration, cleanup can still wait up to five seconds for another SQLite writer.
@@ -457,15 +508,19 @@ The [queue controls trial](measurement-template.md#queue-controls) met the read 
 - [x] **Build.** Run the approved reference workflow under one NativeBuild admission. Preserve migrations, restart behavior, service readiness, isolated groups, worker health, output validation and teardown.
 - [x] **Unit and integration checks.** Reject nested scheduler entry, partial failures, lost services, missing tests, stale evidence and unsupported dependency declarations. Check cancellation and cleanup.
 - [x] **CLI check.** [Run the disposable pilot](../tests/workflow_pilot.py) with independent ports, databases, file stores and workers. Deny external executables on the static path and rehearse rollback after draining jobs.
-- [x] **Performance check.** [Compare all five routes](measurement-template.md#reference-workflow-comparison) through cleanup, including queue waits, CPU, RAM and output identity. The synthetic pilot has no authority to switch existing projects. Keep default policy qualification open.
+- [x] **Performance check.** [Compare direct Node and three NativeBuild modes](measurement-template.md#reference-workflow-comparison) through cleanup, including queue waits, CPU, RAM and output identity. The synthetic pilot has no authority to switch existing projects. Keep default policy qualification open.
 
 ### NB-33 · Qualification and default selection
 
-- [ ] **Scope.** After the preceding tickets, update benchmarks, the measurement template and the documented default policy. Keep raw measurements private.
-- [ ] **Build.** Consolidate reproducible results, the decision log, known limits and rollback instructions.
-- [ ] **Unit check.** Run the full Rust and Python regression suites, including scheduler, cancellation, migrations, tool changes, permissions and interrupted publication.
+- [x] **Scope.** The [qualification procedure](measurement-template.md#scheduler-qualification) and [benchmark record](benchmarks.md#scheduler-qualification-and-rollback) cover the default policy. Keep raw measurements private.
+- [x] **Build.** Record the decision, limits and [rollback steps](measurement-template.md#sustained-use-and-rollback). Check the same release with scheduling disabled, static and adaptive.
+- [x] **Unit check.** The default Rust and Python regression suites passed, including scheduler, cancellation, migrations, tool changes, permissions and interrupted publication. Eight opt-in Rust tests were ignored. The live adaptive pressure check is tracked separately.
 - [ ] **CLI check.** Repeat the matrix below on a clean installation and an upgraded state directory. Include a sustained mixed workload for at least 60 minutes and verify that resources return to baseline.
 - [ ] **Performance check.** Apply every hard budget, explain outliers, report inconclusive comparisons and retain the simplest strategy supported by the evidence. Review the change of defaults separately.
+
+**Decision on 22 December 2026.** Keep the single heavy lock by default. When scheduling is enabled, use static unless the operator selects adaptive. The busy-host trial exceeded the admission and queue-read limits. Adaptive work timed out under memory pressure. Clean and upgraded state passed policy rollback. A change of defaults needs a new complete comparison under the [same limits](#9-performance-qualification). Keep the release checks open.
+
+**Follow-up on 23 December 2026.** The [local build trials](benchmarks.md#static-scheduler-admission-on-local-builds) put median added admission below 1 ms on both fixtures after removing repeated reads. End-to-end results varied across trials. The final paired interval still crossed the 1% limit. A job that timed out after the CPU budget cleared reported `memory_pressure`. Repeat qualification on an idle host with memory safeguards enabled before reconsidering the defaults.
 
 ## 9. Performance qualification
 
@@ -505,7 +560,7 @@ Measure the memory increase relative to an equivalent idle CLI process and also 
 
 ### How to compare
 
-1. Measure the direct project command, the existing external queue where applicable, the current one-slot NativeBuild version, the configurable static version and the adaptive candidate. Identify differences in scope. Use direct npm only for work it actually performs.
+1. Compare the direct project command with NativeBuild’s single-slot, static and adaptive modes. Identify differences in scope. Use direct npm only for work it actually performs.
 2. Keep the same source, dependencies, toolchain, test selection, database starting state, worker limits and hardware. Measure cold, warm and edited cases separately. Include startup, approval inspection where required, waiting, preparation, execution, publication and synchronous cleanup.
 3. Alternate runner order. Start with five independent runs per long scenario per variant and collect at least 20 warm samples before presenting distribution estimates. Increase the sample count when variation obscures the proposed gain. A noisy result remains inconclusive.
 4. Sample the whole foreground process tree at a documented interval. Report CPU and resident RAM as low, median and peak, including the sample count. Report host pressure, swap, service and VM consumption separately. Flag shared-memory double counting and missed short peaks.
@@ -519,21 +574,25 @@ For each interactive scenario, measure from the request or edit through the firs
 
 ## 10. Migration, rollback and completion
 
-### Moving off Herdr
+### Adopting the scheduler
 
-1. Establish NativeBuild as an independent scheduler on synthetic projects. Leave external workflows untouched.
-2. Inventory every queue entry point in a private pilot, including package scripts, wrappers, agent hooks and nested build or test scripts. Preserve the underlying resource protections and release requirements.
-3. Test the original route and the NativeBuild route separately. Use an explicit approved adapter to invoke the underlying workflow once. Do not wrap another queue or bypass a project lock with an environment variable.
-4. Drain active runs before switching ownership. Confirm that all clients use the same coordination domain, every required check runs and external queue processes are absent from the migrated path.
-5. If checks diverge, pressure grows or the budget fails, pause new admissions, drain owned work, restore the previous scheduling route and verify it with a disposable reference run. Preserve evidence and unrelated projects. No machine-wide removal of Herdr is required.
+1. Run the existing project command and NativeBuild separately on disposable copies. Compare required checks, outputs, timing and resource use.
+2. Drain active jobs before switching. Keep one scheduler per resource scope and preserve project locks and release checks.
+3. If checks diverge or resource limits are exceeded, pause new work, drain owned jobs and verify the original command on a disposable copy.
 
 ### Boundaries
 
 Keep distributed execution, cloud workers, a permanent daemon, automatic termination of builds under memory pressure, machine-learning predictions and a visual workflow editor outside this phase. Desktop work can consume the CLI events after qualification. No migration of a real project or deployment is authorized by this plan.
 
+A separate [three-Mac experiment](measurement-template.md#compare-independent-jobs-on-three-macs) measures the value of splitting independent disposable jobs across trusted hosts. The Mac starting the command coordinates the run and participates as a worker. Every worker follows the same [runtime cache policy](benchmarks.md#shared-runtime-policy-on-three-macs). The experiment does not change admission, discover peers, move an existing project or establish a shared queue. See the [original results and setup cost](benchmarks.md#independent-workflows-across-three-macs).
+
+The [experimental placement policy](measurement-template.md#choose-where-to-run-independent-jobs) chooses how many independent fixture jobs each Mac receives before a batch starts. It keeps two Node workers per job and never migrates work in progress. This policy runs in the Python experiment. The Rust queue still governs local admission separately. See the [placement measurements](benchmarks.md#adaptive-job-placement-on-three-macs).
+
+The [optional session monitor](measurement-template.md#monitor-capacity-during-a-session) can supply capacity readings to this experiment while jobs run. It has no daemon or persistent host history. Its 500 ms freshness limit applies only to fixture placement. The local Rust queue retains its own measurement and admission rules. See the [timing and idle measurements](benchmarks.md#background-capacity-monitoring).
+
 ### Definition of done
 
-- [ ] Supported workflows run independently of Herdr, with one admission decision per resource scope.
+- [ ] Each supported workflow makes one admission decision per resource scope.
 - [ ] Machine and project settings are explainable and enforceable across participating processes.
 - [x] Waiting tasks avoid expensive preparation, stale approvals fail safely and controls remain available during saturation.
 - [ ] Simultaneous agents and worktrees cannot exceed hard limits or corrupt shared output.

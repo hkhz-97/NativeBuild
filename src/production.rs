@@ -1,12 +1,15 @@
 use crate::{state_dir, R};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 // Stage beside the destination so publication is atomic across snapshot locations.
 pub fn publish(work: &Path, id: i64, cancelled: impl Fn() -> R<bool>) -> R<PathBuf> {
     let root = state_dir()?.join("builds");
-    fs::create_dir_all(&root)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&root)?;
     let meta = root.symlink_metadata()?;
     if !meta.is_dir() || meta.permissions().mode() & 0o022 != 0 {
         return Err("Expected a trusted builds directory".into());

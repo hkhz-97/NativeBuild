@@ -89,6 +89,20 @@ class Measurements(unittest.TestCase):
         args.full = 19
         self.assertEqual(qualify(args, -2, False), "smoke")
 
+    def test_full_build_reports_missed_samples_separately(self):
+        result = dict(returncode=0, stdout="", wall_ms=100, samples=[{}],
+                      stderr="fixture.start\nfixture.complete\n")
+        with tempfile.TemporaryDirectory() as work, patch("measure_scheduler.sys.platform", "darwin"), \
+                patch("measure_scheduler.usage", create=True, return_value={}), \
+                patch("measure_scheduler.check_build"):
+            env = dict(TMPDIR=work, NATIVEBUILD_HOME=work)
+            rows = [record(dict(result, missed_samples=n), "full", "baseline", n, env, "")
+                    for n in (1, 2)]
+            summary = summarize(rows)
+        self.assertEqual(summary["errors"], 0)
+        self.assertEqual(summary["sample_count"], 2)
+        self.assertEqual(summary["missed_samples"], 3)
+
     def test_pairs_alternate_with_independent_state_and_trace_scope(self):
         inspection = json.dumps(dict(tasks=dict(build=dict(approval="ok"))))
 
@@ -113,6 +127,7 @@ class Measurements(unittest.TestCase):
         self.assertEqual(report["verdict"], "smoke")
         self.assertFalse(report["trace_baseline"])
         self.assertNotIn("added_admission_ns", report)
+        self.assertNotIn("paired_wall_ms", report)
         self.assertEqual(report["full_overhead_percent"], 3)
         self.assertEqual([r["variant"] for r in report["runs"]],
                          ["baseline", "candidate", "candidate", "baseline"] * 4)
@@ -139,7 +154,10 @@ class Measurements(unittest.TestCase):
                 result["stdout"] = event + "\n" + event
                 result["stderr"] = "fixture.start\nfixture.complete\n"
                 if elapsed is not None:
-                    result["stderr"] += message(admission_ns=elapsed, total_ns=elapsed, children=1)
+                    execute = (5 if candidate else 2) * 1_000_000
+                    result["wall_ms"] = 101 if candidate else 100
+                    result["stderr"] += message(admission_ns=elapsed, execute_ns=execute,
+                                                total_ns=elapsed + execute, children=1)
             return result
 
         for missing in (False, True):
@@ -154,6 +172,11 @@ class Measurements(unittest.TestCase):
                 self.assertEqual(report["summary"][scenario]["baseline"]["errors"], int(missing))
                 self.assertEqual(report["added_admission_ns"][scenario],
                                  distribution([8] if missing else [-3, 8]))
+                count = 1 if missing else 2
+                self.assertEqual(report["paired_wall_ms"][scenario],
+                                 dict(wall=distribution([1] * count),
+                                      execution=distribution([3] * count),
+                                      outside_execution=distribution([-2] * count)))
 
 
 if __name__ == "__main__":

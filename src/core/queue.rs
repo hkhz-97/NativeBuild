@@ -1,6 +1,7 @@
 //! One SQLite row contains a request's entire claim set.
 //! Only admitted, running and quarantined rows consume capacity.
 use super::lease::{self, Lease, State, Wake};
+use super::scheduler::resource_key;
 use super::trace::{self, Phase};
 use crate::timeline::{now_ms, Timeline, LOCK_WAIT};
 use crate::R;
@@ -21,8 +22,79 @@ pub mod diagnostics;
 use controls::{paused, priority_name};
 pub use controls::{reprioritize, set_paused, Busy};
 pub mod policy;
+pub(crate) mod service;
 pub use budget::Plan;
 use budget::{Demand, Snapshot};
+
+const EXTRA_SLOT_KEY_PREFIX: &str = "extra-slot:";
+const STACK_START: &str = "apple-stack:";
+
+fn hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+// Keep the real worker and checkout keys so unrelated clients (including
+// older versions) still see both exclusive claims. Never store the raw nonce.
+pub(super) fn stack_start(checkout: &str, attempt: &str) -> Option<String> {
+    (hex(checkout, 64) && hex(attempt, 32)).then(|| {
+        let ticket = resource_key("apple-stack", attempt);
+        format!("{STACK_START}{checkout}:{ticket}")
+    })
+}
+
+fn shared_start_keys(left: &[String], right: &[String]) -> Option<[String; 3]> {
+    fn unique<'a>(keys: &'a [String], prefix: &str) -> Option<&'a str> {
+        let mut matches = keys.iter().filter(|k| k.starts_with(prefix));
+        let key = matches.next()?;
+        matches.next().is_none().then_some(key)
+    }
+
+    let start = unique(left, STACK_START)?;
+    if unique(right, STACK_START)? != start {
+        return None;
+    }
+    let (checkout, ticket) = start.strip_prefix(STACK_START)?.split_once(':')?;
+    if !hex(checkout, 64) || !hex(ticket, 64) {
+        return None;
+    }
+    let worker = resource_key("worker", "apple");
+    let tree = resource_key("worktree", checkout);
+    for keys in [left, right] {
+        let vm = unique(keys, service::PREFIX)?;
+        service::validate(vm).ok()?;
+        if vm.strip_prefix(service::PREFIX)?.split_once(':')?.0 != checkout
+            || !keys.contains(&worker)
+            || !keys.contains(&tree)
+        {
+            return None;
+        }
+    }
+    Some([start.to_owned(), worker, tree])
+}
+
+// Admission, fair backfill and diagnostics must agree about exactly which
+// claims conflict. VM identity, ports, volumes and operator locks stay exclusive.
+fn conflicts(left: &[String], right: &[String]) -> bool {
+    let mut common = left.iter().filter(|key| right.contains(key)).peekable();
+    if common.peek().is_none() {
+        return false;
+    }
+    shared_start_keys(left, right).is_none_or(|shared| common.any(|key| !shared.contains(key)))
+}
+
+pub(super) fn extra_slot(worktree: &str) -> String {
+    format!("{EXTRA_SLOT_KEY_PREFIX}{worktree}")
+}
+
+fn slot_count(keys: &[String]) -> u64 {
+    1 + u64::from(
+        keys.iter()
+            .any(|key| key.starts_with(EXTRA_SLOT_KEY_PREFIX)),
+    )
+}
 
 #[derive(Clone)]
 pub struct Request {
@@ -64,18 +136,18 @@ struct Slots {
 }
 
 impl Slots {
-    fn release_heavy(&mut self) {
-        self.total -= 1;
+    fn release_heavy(&mut self, slots: u64) {
+        self.total -= slots;
         self.heavy -= 1;
     }
 
-    fn release_full(&mut self) {
+    fn release_full(&mut self, slots: u64) {
         self.full -= 1;
-        self.release_heavy();
+        self.release_heavy(slots);
     }
 
     fn add(&mut self, holder: &Holder) {
-        self.total += 1;
+        self.total += slot_count(&holder.keys);
         self.heavy += u64::from(holder.heavy);
         self.full += u64::from(holder.full);
     }
@@ -92,6 +164,7 @@ struct Holder {
 #[derive(Default)]
 struct Occupancy {
     reserved: Demand,
+    services: service::Reservations,
     host: Option<Snapshot>,
     global: Slots,
     projects: HashMap<String, Slots>,
@@ -100,13 +173,18 @@ struct Occupancy {
 
 impl Occupancy {
     fn active(tx: &Connection) -> R<Self> {
-        let mut used = Self::default();
+        let mut used = Self {
+            services: service::durable(tx)?,
+            ..Self::default()
+        };
         let mut stmt = tx.prepare_cached(
             "SELECT project,heavy,full_check,resources,millicores,memory_mib FROM scheduler_tasks
              WHERE status IN ('admitted','running','quarantined')",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
+            let keys = serde_json::from_str::<Vec<String>>(&row.get::<_, String>(3)?)?;
+            used.services.startup(&keys)?;
             used.add(Holder {
                 demand: Demand {
                     millicores: row.get(4)?,
@@ -115,7 +193,7 @@ impl Occupancy {
                 project: row.get(0)?,
                 heavy: row.get(1)?,
                 full: row.get(2)?,
-                keys: serde_json::from_str(&row.get::<_, String>(3)?)?,
+                keys,
             });
         }
         Ok(used)
@@ -135,34 +213,40 @@ impl Occupancy {
     fn reason(&self, req: &Request) -> Option<&'static str> {
         let empty = Slots::default();
         let local = self.projects.get(&req.project).unwrap_or(&empty);
-        if self.global.total >= req.concurrent {
+        let slots = slot_count(&req.keys);
+        if self.global.total + slots > req.concurrent {
             Some("global_limit")
         } else if req.heavy && self.global.heavy >= req.max_heavy {
             Some("heavy_limit")
         } else if req.full && self.global.full >= req.max_full {
             Some("full_limit")
-        } else if local.total >= req.per_project {
+        } else if local.total + slots > req.per_project {
             Some("project_limit")
         } else if req.heavy && local.heavy >= req.project_heavy {
             Some("project_heavy_limit")
         } else if req.full && local.full >= req.project_full {
             Some("project_full_limit")
-        } else if self
-            .holders
-            .iter()
-            .any(|h| h.keys.iter().any(|k| req.keys.contains(k)))
+        } else if self.services.conflicts(&req.keys)
+            || self.holders.iter().any(|h| conflicts(&h.keys, &req.keys))
         {
             Some("resource_conflict")
-        } else if let Some(plan) = req.plan {
-            plan.exceeded(self.reserved).or_else(|| {
+        } else if let Some(mut plan) = req.plan {
+            let mut reserved = self.reserved;
+            let guests = self.services.demand();
+            reserved.add(guests);
+            plan.demand.add(self.services.additional(&req.keys));
+            plan.exceeded(reserved).or_else(|| {
                 let host = self.host.as_ref()?;
                 if !host
                     .state
-                    .fits(host.now, self.reserved.memory_mib, plan.demand.memory_mib)
+                    .fits(host.now, reserved.memory_mib, plan.demand.memory_mib)
                 {
                     Some("memory_reserve")
                 } else if req.heavy {
-                    host.state.reason(host.now, self.global.heavy)
+                    host.state.reason(
+                        host.now,
+                        self.global.heavy + u64::from(guests.millicores > 0),
+                    )
                 } else {
                     None
                 }
@@ -273,6 +357,13 @@ enum Decision {
     Cancelled,
 }
 
+fn queue_timeout(reason: Option<&'static str>) -> Box<dyn std::error::Error> {
+    match reason {
+        Some(reason) => format!("Scheduler queue timeout ({reason})").into(),
+        None => "Scheduler queue timeout".into(),
+    }
+}
+
 fn admission_result<T>(result: R<T>, timeout: Duration) -> R<T> {
     let Err(error) = &result else { return result };
     let code = error
@@ -286,8 +377,9 @@ fn admission_result<T>(result: R<T>, timeout: Duration) -> R<T> {
             return Err(Busy("scheduler_lock").into());
         }
         if timeout <= LOCK_WAIT {
-            return Err("Scheduler queue timeout".into());
+            return Err(queue_timeout(Some("scheduler_lock")));
         }
+        return Err(format!("Scheduler lock wait failed (scheduler_lock). {error}").into());
     }
     result
 }
@@ -465,14 +557,19 @@ impl Permit {
             }
         }
         let suspended = paused(&tx)?;
-        let mut used = if empty || suspended {
+        let mut used = if suspended {
             Occupancy::default()
+        } else if empty {
+            Occupancy {
+                services: service::durable(&tx)?,
+                ..Occupancy::default()
+            }
         } else {
             Occupancy::active(&tx)?
         };
         if let Some(plan) = req.plan.filter(|_| !suspended) {
-            let Some(snapshot) = Snapshot::refresh(&tx, plan, used.global.total == 0, observation)?
-            else {
+            let idle = used.global.total == 0 && used.services.demand().memory_mib == 0;
+            let Some(snapshot) = Snapshot::refresh(&tx, plan, idle, observation)? else {
                 return Ok(Decision::Refresh);
             };
             used.host = Some(snapshot);
@@ -498,7 +595,7 @@ impl Permit {
                 return Err(Busy(reason).into());
             }
         } else if started.elapsed() >= req.timeout {
-            return Err("Scheduler queue timeout".into());
+            return Err(queue_timeout(reason));
         }
         let when = now_ms()?;
         let admitted = reason.is_none().then_some(when);
@@ -615,7 +712,7 @@ impl Permit {
                     return Err(Busy("telemetry_refresh").into());
                 }
                 Decision::Refresh if started.elapsed() >= self.request.timeout => {
-                    return Err("Scheduler queue timeout".into());
+                    return Err(queue_timeout(Some("telemetry_refresh")));
                 }
                 Decision::Refresh => continue,
                 Decision::Blocked(reason) => reason,
@@ -636,7 +733,7 @@ impl Permit {
                 }
                 let remaining = self.request.timeout.saturating_sub(started.elapsed());
                 if remaining.is_zero() {
-                    return Err("Scheduler queue timeout".into());
+                    return Err(queue_timeout(Some(reason)));
                 }
                 self.limit_lock_wait(started)?;
                 // Static blockers can alternate with queue order on every grant.
@@ -747,6 +844,46 @@ impl Permit {
         Ok(id)
     }
 
+    // Keep retries and quarantine in Drop, outside the write transaction.
+    pub(super) fn finish_workflow(
+        &mut self,
+        id: i64,
+        status: &str,
+        code: Option<i32>,
+        elapsed: u64,
+        details: &Value,
+    ) -> R<Value> {
+        let finish = || self.db.finish(id, status, code, elapsed, details);
+        let (heavy, gone) = self.lease.finish_workers();
+        if !gone {
+            return finish();
+        }
+        let tx = immediate(&self.db)?;
+        let event = finish()?;
+        let released = matches!(
+            tx.execute(
+                "DELETE FROM scheduler_tasks
+                     WHERE request_id=? AND owner=? AND run_id=? AND status='running'",
+                params![self.id, self.lease.key(), id],
+            ),
+            Ok(1)
+        );
+        if tx.commit().is_err() {
+            // A cleanup error may have rolled back the entire transaction.
+            // Persist the terminal result alone before ordinary recovery.
+            return finish();
+        }
+        if released {
+            self.id = 0;
+            drop(heavy);
+            if let Err(e) = self.lease.release_finished() {
+                eprintln!("Scheduler cleanup deferred: {e}");
+            }
+            lease::notify(&self.home);
+        }
+        Ok(event)
+    }
+
     pub fn promote(&mut self, worktree_key: String, cancelled: impl Fn() -> R<bool>) -> R<bool> {
         if cancelled()? {
             return Ok(false);
@@ -811,16 +948,7 @@ impl Drop for Permit {
 
 impl Permit {
     fn release(&mut self) -> R<()> {
-        let mut state = self.lease.retire()?;
-        // A concurrent fork retains the owner's close-on-exec descriptor until
-        // exec. Recheck briefly and never free a claim without proof of exit.
-        for delay in [250, 500, 1000, 2000, 4000, 8000] {
-            if state != State::Active {
-                break;
-            }
-            std::thread::sleep(Duration::from_micros(delay));
-            state = lease::probe(&self.home, self.lease.key())?;
-        }
+        let state = self.lease.retire()?;
         reconcile(&self.db, &self.home, self.lease.key(), state)
     }
 }
@@ -953,6 +1081,10 @@ fn snapshot(db: &Timeline, home: &Path) -> R<Value> {
     }
     let mut result = json!({"schema_version":1,"paused":suspended});
     result["requests"] = Value::Array(requests);
+    let services = service::active(&tx)?.report();
+    if !services.is_empty() {
+        result["services"] = Value::Array(services);
+    }
     Ok(result)
 }
 
@@ -1017,6 +1149,89 @@ mod tests {
             .expect("Request should be blocked")
             .to_string();
         assert!(error.contains(reason), "Expected {reason}, got {error}");
+    }
+
+    pub(super) fn stack_request(checkout: &str, service: &str, attempt: &str) -> Request {
+        let mut req = request("app", true, false, &[]);
+        req.task = "image".into();
+        req.project_heavy = 2;
+        req.keys.push(resource_key("worker", "apple"));
+        req.keys.push(resource_key("worktree", checkout));
+        service::Claim::new(checkout, service, vec![]).extend(&mut req.keys);
+        req.keys.extend(stack_start(checkout, attempt));
+        req
+    }
+
+    #[test]
+    fn stack_starts_only_share_the_worker_and_checkout_with_siblings() {
+        let tree = "a".repeat(64);
+        let attempt = "b".repeat(32);
+        let web = stack_request(&tree, "web", &attempt);
+        let db = stack_request(&tree, "db", &attempt);
+        assert!(!conflicts(&web.keys, &db.keys));
+        assert!(conflicts(&web.keys, &web.keys));
+        assert!(!web.keys.iter().any(|key| key.contains(&attempt)));
+        for mut other in [
+            stack_request(&tree, "db", &"c".repeat(32)),
+            stack_request(&"d".repeat(64), "db", &attempt),
+            stack_request(&tree, "db", "invalid"),
+        ] {
+            assert!(conflicts(&web.keys, &other.keys));
+            other.keys.retain(|key| !key.starts_with(STACK_START));
+            assert!(conflicts(&web.keys, &other.keys));
+        }
+        for key in ["named", "port", "volume"] {
+            let mut first = web.keys.clone();
+            let mut second = db.keys.clone();
+            first.push(resource_key(key, "exclusive"));
+            second.push(resource_key(key, "exclusive"));
+            assert!(conflicts(&first, &second));
+        }
+        // A missing or ambiguous identity cannot confer sharing.
+        for i in 0..db.keys.len() {
+            let mut incomplete = db.keys.clone();
+            incomplete.remove(i);
+            assert!(conflicts(&web.keys, &incomplete));
+        }
+        let mut duplicate = db.keys.clone();
+        service::Claim::new(&tree, "other", vec![]).extend(&mut duplicate);
+        assert!(conflicts(&web.keys, &duplicate));
+    }
+
+    #[test]
+    fn stack_starts_charge_each_guest_and_explain_only_real_blockers() -> R<()> {
+        let tmp = tempdir()?;
+        let home = tmp.path();
+        let start = |name| stack_request(&"a".repeat(64), name, &"b".repeat(32));
+        let mut web = start("web");
+        let operator = resource_key("named", "exclusive");
+        web.keys.push(operator.clone());
+        let first = take(home, web)?;
+        let mut db = start("db");
+        db.project_heavy = 1;
+        blocked(home, db, "project_heavy_limit");
+        let second = take(home, start("db"))?;
+        blocked(home, start("api"), "heavy_limit");
+        let used = Occupancy::active(&first.db.0)?;
+        assert_eq!(used.global.heavy, 2);
+        assert_eq!(used.services.demand().memory_mib, 2 * service::MEMORY_MIB);
+        thread::scope(|s| -> R<()> {
+            let mut waiting = start("api");
+            waiting.keys.push(operator);
+            waiting.max_heavy = 3;
+            waiting.per_project = 3;
+            waiting.project_heavy = 3;
+            waiting.timeout = Duration::from_secs(5);
+            let waiter = s.spawn(|| acquire(home, waiting, || Ok(false)).unwrap().is_some());
+            let report = diagnostics::explain(home, pending(home)?)?;
+            assert_eq!(report["blocking_request_ids"], json!([first.id]));
+            assert!(!report.to_string().contains(STACK_START));
+            drop(first);
+            assert!(waiter.join().unwrap());
+            Ok(())
+        })?;
+        drop(second);
+        Ok(())
     }
 
     fn pending(home: &Path) -> R<i64> {
@@ -1091,6 +1306,51 @@ mod tests {
     }
 
     #[test]
+    fn preflight_slots_survive_queueing_and_release_together() -> R<()> {
+        let tmp = tempdir()?;
+        let home = tmp.path();
+        let mut two = request("app", true, true, &[&extra_slot("tree")]);
+        two.task = crate::node::app::PREFLIGHT_TASK.into();
+        let light = request("app", false, false, &[]);
+        let first = take(home, light.clone())?;
+        blocked(home, two.clone(), "project_limit");
+        thread::scope(|s| -> R<()> {
+            let mut waiting = two.clone();
+            waiting.timeout = Duration::from_secs(3);
+            let waiter = s.spawn(|| acquire(home, waiting, || Ok(false)).unwrap().is_none());
+            let id = pending(home)?;
+            let (pending, _) = pending_requests(&first.db.0, &two)?;
+            assert_eq!(pending.len(), 1);
+            assert_eq!(slot_count(&pending[0].req.keys), 2);
+            assert_eq!(cancel(home, id)?["status"], "cancelled");
+            assert!(waiter.join().unwrap());
+            Ok(())
+        })?;
+        drop(first);
+        let active = take(home, two)?;
+        let used = &diagnostics::status(home, home)?["slots"];
+        assert_eq!(used["concurrent"]["used"], 2);
+        assert_eq!(used["heavy"]["used"], 1);
+        assert_eq!(used["full"]["used"], 1);
+        blocked(home, light.clone(), "project_limit");
+        let other = take(home, request("other", false, false, &[]))?;
+        blocked(
+            home,
+            Request {
+                concurrent: 3,
+                ..request("third", false, false, &[])
+            },
+            "global_limit",
+        );
+        drop((active, other));
+        assert_eq!(
+            diagnostics::status(home, home)?["slots"]["concurrent"]["used"],
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
     fn cancellation_and_timeout_leave_no_partial_claims_or_history() -> R<()> {
         let d = tempdir()?;
         let home = d.path();
@@ -1124,7 +1384,7 @@ mod tests {
             timeout: Duration::from_millis(25),
             ..waiting()
         };
-        blocked(home, expiry, "timeout");
+        blocked(home, expiry, "queue timeout (project_heavy_limit)");
         assert_eq!(list(home)?["requests"].as_array().unwrap().len(), 1);
         assert_eq!(active.db.history("a")?, json!([]));
         drop(active);
@@ -1206,6 +1466,81 @@ mod tests {
         db.0.execute_batch("DROP INDEX scheduler_status")?;
         assert!(Timeline::with_queue(home)?.has_queue()?);
         assert_eq!(Timeline::open(home)?.event(id)?, old);
+        Ok(())
+    }
+
+    #[test]
+    fn workflow_finish_honors_stop_and_releases_before_drop() -> R<()> {
+        for stop in [false, true] {
+            let home = tempdir()?;
+            let mut permit = take(home.path(), request("a", true, true, &["x"]))?;
+            let id = permit.start("a", "hash", "verify", &json!({}))?;
+            let db = permit.db.clone();
+            if stop {
+                db.request_stop(id)?;
+            }
+            let event = permit.finish_workflow(
+                id,
+                "passed",
+                Some(0),
+                12,
+                &json!({"workflow_result":"evidence"}),
+            )?;
+            assert_eq!(permit.id, 0);
+            assert_eq!(event["status"], if stop { "cancelled" } else { "passed" });
+            assert_eq!(event["details"]["workflow_result"].is_null(), stop);
+            assert_eq!(Timeline::open(home.path())?.event(id)?, event);
+            assert!(db.request_stop(id).is_err());
+            let _next = take(home.path(), request("b", true, true, &["x"]))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn workflow_finish_quarantines_surviving_workers() -> R<()> {
+        let home = tempdir()?;
+        let mut permit = take(home.path(), request("a", true, true, &["x"]))?;
+        let id = permit.start("a", "hash", "verify", &json!({}))?;
+        let db = permit.db.clone();
+        let mut command = Command::new("/bin/cat");
+        command.stdin(Stdio::piped()).stdout(Stdio::null());
+        permit.lease.scope(|| lease::inherit(&mut command))?;
+        let mut child = command.spawn()?;
+        let event = permit.finish_workflow(id, "failed", Some(1), 12, &json!({}))?;
+        assert_ne!(permit.id, 0);
+        drop(permit);
+        assert_eq!(list(home.path())?["requests"][0]["status"], "quarantined");
+        blocked(home.path(), request("b", true, true, &[]), "full_limit");
+        assert!(child.wait()?.success());
+        let _next = take(home.path(), request("b", true, true, &["x"]))?;
+        assert_eq!(db.event(id)?, event);
+        Ok(())
+    }
+
+    #[test]
+    fn workflow_finish_preserves_result_on_release_failure() -> R<()> {
+        for failure in ["ABORT", "ROLLBACK"] {
+            let home = tempdir()?;
+            let mut permit = take(home.path(), request("a", true, true, &[]))?;
+            let id = permit.start("a", "hash", "verify", &json!({}))?;
+            let db = permit.db.clone();
+            db.0.execute_batch(&format!(
+                "CREATE TEMP TRIGGER fail_release BEFORE DELETE ON scheduler_tasks
+                 BEGIN SELECT RAISE({failure}, 'release error'); END;"
+            ))?;
+            let event = permit.finish_workflow(id, "passed", Some(0), 12, &json!({}))?;
+            assert_eq!(event["status"], "passed");
+            assert_ne!(permit.id, 0);
+            assert_eq!(
+                lease::probe(home.path(), permit.lease.key())?,
+                State::Active
+            );
+            assert_eq!(Timeline::open(home.path())?.event(id)?, event);
+            db.0.execute_batch("DROP TRIGGER fail_release")?;
+            drop(permit);
+            assert_eq!(list(home.path())?["requests"], json!([]));
+            assert_eq!(db.event(id)?, event);
+        }
         Ok(())
     }
 

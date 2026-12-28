@@ -1,4 +1,4 @@
-use super::{buildkit, context, oci, stages, verify};
+use super::{buildkit, context, oci, residue::Claim, stages, verify};
 use crate::core::trace::{self, Phase};
 use crate::{core::scheduler, task, workspace, R};
 use clap::{Args, ValueEnum};
@@ -279,27 +279,19 @@ impl Request {
         let _slot = if plan.native || !admission.legacy() {
             None
         } else {
-            let home = crate::state_dir()?;
-            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&home)?;
-            let info = home.symlink_metadata()?;
-            if !info.is_dir() || info.permissions().mode() & 0o022 != 0 {
-                return Err("Expected a trusted state directory".into());
-            }
-            Some(
-                scheduler::acquire(&home, || Ok(signals.cancelled()))?
-                    .ok_or("Image build cancelled")?,
-            )
+            Some(legacy_slot(&signals)?.ok_or("Image build cancelled")?)
         };
         let temp = tempfile::tempdir_in(parent)?;
         drop(prepare);
-        let result =
-            admission.scope(|| self.build_staged(&plan, &signals, temp.path(), &destination));
+        let claim = (!plan.native)
+            .then(|| Claim::new(temp.path(), self.worker == Some(Worker::Apple)))
+            .transpose()?;
+        let result = admission.scope(|| {
+            self.build_staged(&plan, &signals, temp.path(), &destination, claim.as_ref())
+        });
         let _cleanup = trace::enter(Phase::Cleanup);
         drop(temp);
+        drop(claim);
         result.map(|()| 0)
     }
 
@@ -309,6 +301,7 @@ impl Request {
         signals: &task::Interrupts,
         root: &Path,
         out: &Path,
+        claim: Option<&Claim>,
     ) -> R<()> {
         let prepare = trace::enter(Phase::Prepare);
         let staged = root.join("context");
@@ -332,7 +325,8 @@ impl Request {
                 &fs::read_to_string(staged.join("Dockerfile"))?,
                 self.target.as_deref(),
             )?;
-            let digest = buildkit::export(self, root, signals, &plan.report)?;
+            let claim = claim.ok_or("Missing export record")?;
+            let digest = buildkit::export(self, root, signals, &plan.report, claim)?;
             let archive = root.join("image.tar");
             if archive.symlink_metadata()?.is_dir() {
                 fs::rename(archive, &layout)?;
@@ -354,11 +348,25 @@ impl Request {
             .ok_or("Missing verified digest")?;
         {
             let _publish = trace::enter(Phase::Publish);
-            publish(&layout, out)?;
+            crate::workspace::publish_new(&layout, out)?;
         }
         println!("{digest}");
         Ok(())
     }
+}
+
+pub(crate) fn legacy_slot(signals: &task::Interrupts) -> R<Option<fs::File>> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let home = crate::state_dir()?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&home)?;
+    let info = home.symlink_metadata()?;
+    if !info.is_dir() || info.permissions().mode() & 0o022 != 0 {
+        return Err("Expected a trusted state directory".into());
+    }
+    scheduler::acquire(&home, || Ok(signals.cancelled()))
 }
 
 pub fn inspect_image(input: &Path, platform: &str) -> R<Value> {
@@ -368,29 +376,4 @@ pub fn inspect_image(input: &Path, platform: &str) -> R<Value> {
     let stage = tempfile::tempdir()?;
     verify::unpack(input, stage.path())?;
     verify::verify(stage.path(), platform)
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn publish(src: &Path, dest: &Path) -> R<()> {
-    use nix::libc;
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    let src = CString::new(src.as_os_str().as_bytes())?;
-    let dest = CString::new(dest.as_os_str().as_bytes())?;
-    // Both names remain live throughout this call. Never replace a concurrent output.
-    #[cfg(target_os = "macos")]
-    let status = unsafe { libc::renamex_np(src.as_ptr(), dest.as_ptr(), libc::RENAME_EXCL) };
-    #[cfg(target_os = "linux")]
-    let status = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            src.as_ptr(),
-            libc::AT_FDCWD,
-            dest.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if status == -1 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
 }

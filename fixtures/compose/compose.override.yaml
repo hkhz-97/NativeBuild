@@ -1,0 +1,10 @@
+services:
+  web:
+    command: ["serve"]
+    environment:
+      - MODE=preview
+    ports:
+      - host_ip: 127.0.0.1
+        published: "${NB_EXAMPLE_PORT:-18080}"
+        target: 8080
+        protocol: tcp

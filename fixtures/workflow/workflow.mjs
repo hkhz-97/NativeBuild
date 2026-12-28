@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, get } from "node:http";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
@@ -59,28 +59,49 @@ class Group {
   }
 
   request = async path => {
-    const response = await fetch(`http://127.0.0.1:${this.port}${path}`, { signal: AbortSignal.timeout(2000) });
-    assert.equal(response.status, 200);
-    return response.json();
+    const body = await new Promise((resolve, reject) => {
+      const options = { hostname: "127.0.0.1", port: this.port, path, signal: AbortSignal.timeout(2000) };
+      get(options, response => {
+        let data = "";
+        response.setEncoding("utf8");
+        response.on("data", chunk => data += chunk);
+        response.on("error", reject);
+        response.on("end", () => {
+          if (response.statusCode === 200 && response.complete) resolve(data);
+          else reject(new Error(`Invalid HTTP response for ${path} (${response.statusCode})`));
+        });
+      }).on("error", reject);
+    });
+    return JSON.parse(body);
   };
 
   async check(generation) {
     assert.deepEqual(await this.request("/ready"), { generation, version: 1 });
   }
 
+  prepare(workerData) {
+    this.worker = new Worker(new URL("./worker.mjs", import.meta.url), { workerData });
+    this.rows = [];
+    this.worker.on("message", row => this.rows.push(row));
+    this.controller = new AbortController();
+    this.exit = once(this.worker, "exit", { signal: this.controller.signal })
+      .catch(error => { this.workerError = error; });
+  }
+
   async export() {
-    const worker = new Worker(new URL("./worker.mjs", import.meta.url), { workerData: this.dir });
-    const rows = [];
-    worker.on("message", row => rows.push(row));
+    if (this.worker) this.worker.postMessage(this.dir);
+    else this.prepare(this.dir);
+    const deadline = setTimeout(() => this.controller.abort(), 3000);
     try {
-      const [code] = await once(worker, "exit", { signal: AbortSignal.timeout(3000) });
-      assert.equal(code, 0);
-      assert.deepEqual(rows, [`${this.name}:${this.suite.value}\n`]);
-      await this.check(2);
-      return rows[0];
+      const status = await this.exit;
+      if (this.workerError) throw this.workerError;
+      assert.deepEqual(status, [0]);
     } finally {
-      await worker.terminate();
+      clearTimeout(deadline);
     }
+    assert.deepEqual(this.rows, [`${this.name}:${this.suite.value}\n`]);
+    await this.check(2);
+    return this.rows[0];
   }
 
   async stop() {
@@ -102,6 +123,10 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
 }
 
 try {
+  if (Number(process.env.NATIVEBUILD_WORKERS) >= groups.length) {
+    for (const group of groups) group.prepare();
+    console.error(`workflow prepared ${groups.length} workers`);
+  }
   for (const group of groups) group.migrate();
   stages.push("migrate");
   for (const group of groups) await group.start(1);
@@ -121,6 +146,7 @@ try {
   assert.equal(createHash("sha256").update(output).digest("hex"), plan.output_sha256);
   stages.push("output");
 } finally {
+  for (const group of groups) await group.worker?.terminate();
   for (const group of groups) await group.stop();
   rmSync(root, { recursive: true });
 }

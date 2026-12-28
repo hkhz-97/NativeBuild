@@ -212,7 +212,8 @@ def execution_flags(binary):
                     job.kill()
         if len(waiting) != 1 or waiting[0]["priority"] != "high":
             raise RuntimeError(f"Missing CLI priority override: {waiting}, {err.decode()}")
-        if job.returncode != 1 or out or b"timeout" not in err.lower():
+        expected = f"queue timeout ({waiting[0]['reason']})".encode()
+        if job.returncode != 1 or out or expected not in err.lower():
             raise RuntimeError(f"Invalid timeout result: {job.returncode}, {out}, {err}")
         if set(q.requests()) != {q.ids["gate"]} or len(list(q.root.glob("*.started"))) != 1:
             raise RuntimeError("Rejected builds started work or left pending requests")
@@ -276,7 +277,9 @@ def sqlite_contention(binary):
         with closing(sqlite3.connect(q.state / "timeline.sqlite3")) as db:
             db.execute("BEGIN IMMEDIATE")
             rejected_before_start(q, [*build, "--no-wait"], 75, b"busy", 2)
-            rejected_before_start(q, [*build, "--queue-timeout", "1"], 1, b"timeout", 3)
+            rejected_before_start(q, [*build, "--queue-timeout", "1"], 1, b"queue timeout (scheduler_lock)", 3)
+            rejected_before_start(q, [*build, "--queue-timeout", "30"], 1,
+                                  b"scheduler lock wait failed (scheduler_lock)", 9)
         if run(q, "history", project).stdout != history or set(q.root.glob("*.started")) != started:
             raise RuntimeError("SQLite contention started a build or changed history")
     print("PASS no-wait and queue timeout bound SQLite writer contention")

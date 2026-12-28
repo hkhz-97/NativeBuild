@@ -7,6 +7,12 @@ use std::path::Path;
 #[derive(Debug)]
 pub struct Busy(pub(super) &'static str);
 
+impl Busy {
+    pub(crate) fn resource_conflict() -> Self {
+        Self("resource_conflict")
+    }
+}
+
 impl std::fmt::Display for Busy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Scheduler busy ({})", self.0)

@@ -4,6 +4,7 @@ Build the release CLI first. Use --worker apple, --worker buildkit --socket
 /absolute/buildkitd.sock, or --socket /absolute/docker.sock for Docker Buildx.
 Only select trusted workers. Builds can use the network, start a VM and populate
 shared caches. Keep the seed for reproducibility. Reusing it may warm those edits.
+Use --scenario preserved to change content at a fixed size and modification time.
 """
 import argparse
 from dataclasses import dataclass
@@ -32,23 +33,51 @@ if sys.platform == "darwin":
 
 PLUGIN = Path("/Applications/Docker.app/Contents/Resources/cli-plugins/docker-buildx")
 WORKERS = {"apple": "container", "docker": "docker", "buildkit": "buildctl"}
-SCENARIOS = ("edited", "warm", "pull", "no-cache")
+SCENARIOS = ("edited", "preserved", "warm", "pull", "no-cache")
 INTERVAL = 0.1
 
 
-def run(argv, env, samples=None):
+class BuildFailure(RuntimeError):
+    """Public failure details without command arguments or worker output."""
+
+
+def run(argv, env, samples=None, *, timeout=300):
     if samples is not None and sys.platform == "darwin":
-        out = measure(argv, None, env, timeout=300, interval=INTERVAL)
+        out = measure(argv, None, env, timeout=timeout, interval=INTERVAL)
         samples.extend(out["samples"])
         code, stdout, stderr, elapsed = (out[k] for k in ("returncode", "stdout", "stderr", "wall_ms"))
     else:
         start = time.monotonic()
-        out = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=300)
+        out = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=timeout)
         elapsed = (time.monotonic() - start) * 1000
         code, stdout, stderr = out.returncode, out.stdout, out.stderr
     if code:
-        raise RuntimeError(f"{Path(argv[0]).name} {argv[1]} exited with {code}")
+        raise subprocess.CalledProcessError(code, argv[0])
     return stdout.strip(), stderr, elapsed
+
+
+def reviewed_program(identity):
+    """Check the same canonical CLI identity that NativeBuild includes in its approval."""
+    cli = identity["cli"]
+    path = Path(cli["path"]).resolve(strict=True)
+    st = path.stat()
+    actual = dict(path=str(path), device=st.st_dev, inode=st.st_ino, size=st.st_size,
+                  mtime=list(divmod(st.st_mtime_ns, 10**9)), ctime=list(divmod(st.st_ctime_ns, 10**9)))
+    if actual != cli or not path.is_file() or not os.access(path, os.X_OK):
+        raise ValueError("Worker executable changed after review")
+    return path
+
+
+def reviewed_apple_home(home, identity):
+    """Only address the same per-user store as the approved Apple worker."""
+    path = Path(home)
+    if not path.is_absolute():
+        raise ValueError("Expected an absolute Apple home")
+    path = path.resolve(strict=True)
+    st = path.stat()
+    if not path.is_dir() or dict(path=str(path), device=st.st_dev, inode=st.st_ino) != identity["home"]:
+        raise ValueError("Apple home changed after review")
+    return str(path)
 
 
 @dataclass(frozen=True)
@@ -89,26 +118,74 @@ class Worker:
         identity = plan["worker_identity"]
         if not identity["cli"]:
             raise ValueError(f"Missing approved {WORKERS[self.provider]} executable")
+        if self.provider == "apple" and identity.get("export_method") != "apple-tag-save-v1":
+            raise ValueError("Rebuild the release CLI to compare the same Apple export method")
+        if self.provider == "buildkit" and identity.get("local_inputs") != "approval-scoped-v1":
+            raise ValueError("Rebuild the release CLI to compare the same BuildKit input policy")
         if self.socket and (not self.socket.is_socket() or not identity["socket"]
                             or Path(identity["socket"]["path"]) != self.socket):
             raise ValueError("Missing or unexpected worker socket")
         return plan
 
-    def direct(self, program, source, work):
+    def direct(self, program, source, work, approval=None):
         export = ["--output", f"type=oci,dest={work / 'image.tar'}"]
-        settings = ["--platform", TARGET, "--progress", "plain", *export, "--target", "runtime"]
+        settings = ["--platform", TARGET, "--progress", "plain"]
         if self.provider == "apple":
-            return [program, "build", *settings, *self.policy, source]
+            tag = f"localhost/nativebuild:{secrets.token_hex(16)}"
+            return [program, "build", *settings, "--tag", tag, "--target", "runtime", *self.policy, source]
         endpoint = f"unix://{self.socket}"
         metadata = ["--metadata-file", work / "metadata.json"]
         if self.provider == "docker":
             return [program, "--host", endpoint, "buildx", "build", "--builder", "default",
-                    "--provenance=false", *settings, *metadata, *self.policy, source]
+                    "--provenance=false", *settings, *export, "--target", "runtime", *metadata, *self.policy, source]
         policy = ["--opt", "image-resolve-mode=pull"] if self.scenario == "pull" else self.policy
+        if not re.fullmatch("[0-9a-f]{64}", approval or ""):
+            raise ValueError("Missing approval for BuildKit local inputs")
+        rules, inputs = [], []
+        for name in ("context", "dockerfile"):
+            key = f"direct-{name}-{approval[:32]}"
+            inputs.extend(["--local", f"{key}={source}"])
+            rules.append(dict(action="CONVERT", selector=dict(identifier=f"local://{name}"),
+                              updates=dict(identifier=f"local://{key}")))
+        path = work / "source-policy.json"
+        path.write_text(json.dumps(dict(rules=rules)))
         return [program, "--addr", endpoint, "build", "--frontend", "dockerfile.v0",
-                "--local", f"context={source}", "--local", f"dockerfile={source}",
+                *inputs, "--source-policy-file", path,
                 "--opt", f"platform={TARGET}", "--opt", "target=runtime", *export,
                 *metadata, "--progress", "plain", *policy]
+
+
+def buildkit_platforms(program, socket, env):
+    template = r'{{range .}}{{range .Platforms}}{{printf "%s/%s\n" .OS .Architecture}}{{end}}{{end}}'
+    command = [program, "--addr", f"unix://{socket}", "debug", "workers", "--format", template]
+    output, _, _ = run(command, env, timeout=15)
+    platforms = sorted(set(output.splitlines()))
+    if TARGET not in platforms:
+        raise ValueError("BuildKit worker does not advertise the requested platform")
+    return platforms
+
+
+def apple_export(cmd, output, env, invoke):
+    tag = cmd[cmd.index("--tag") + 1]
+    save = [cmd[0], "image", "save", "--platform", TARGET, "--output", output, tag]
+    delete = [cmd[0], "image", "delete", "--force", tag]
+    failure = None
+    try:
+        stdout, logs, build_ms = invoke("export", cmd, env)
+        if os.path.lexists(output):
+            raise ValueError("Unexpected archive before Apple image save")
+        _, _, save_ms = invoke("save", save, env)
+    except BuildFailure as error:
+        failure = error
+        raise
+    finally:
+        try:
+            _, _, cleanup_ms = invoke("cleanup", delete, env)
+        except BuildFailure as error:
+            if failure is not None:
+                raise BuildFailure(f"{failure}. {error}") from None
+            raise
+    return stdout, logs, build_ms + save_ms + cleanup_ms
 
 
 def cache(log):
@@ -125,17 +202,46 @@ def foreground(samples):
     return dict(sample_count=len(samples), **usage(samples)) if samples else None
 
 
+def context_transfers(log):
+    # BuildKit uses the rewritten source name in its progress labels.
+    # Keep only byte counts. The label includes part of the approval digest.
+    return re.findall(r"transferring (?:context|(?:direct|nb)-context-[0-9a-f]{32}): "
+                      r"([0-9.]+[kMGT]?B) (?:[0-9.]+s )?done\b", log)
+
+
 def build(side, worker, source, plan, work, env, pooled):
     samples = []
+
+    def invoke(phase, command, environment):
+        try:
+            if side == "direct" and phase in ("save", "cleanup"):
+                reviewed_program(plan["worker_identity"])
+            if worker.provider == "apple" and phase in ("export", "save", "cleanup"):
+                environment = dict(environment, HOME=reviewed_apple_home(env["HOME"], plan["worker_identity"]))
+            return run(command, environment, samples, timeout=10 if phase == "cleanup" else 300)
+        except subprocess.CalledProcessError as error:
+            status = error.returncode
+        except subprocess.TimeoutExpired:
+            status = "timeout"
+        except OSError:
+            status = "unavailable"
+        raise BuildFailure(f"fixture={source.name} worker={worker.provider} scenario={worker.scenario} "
+                           f"side={side} phase={phase} exit={status}")
+
     if side == "direct":
         output = work / "image.tar"
-        program = Path(plan["worker_identity"]["cli"]["path"])
-        cmd = worker.direct(program, source, work)
+        program = reviewed_program(plan["worker_identity"])
+        cmd = worker.direct(program, source, work, plan["approval"])
         direct_env = dict(PATH="/usr/bin:/bin:/usr/sbin:/sbin", HOME=env["HOME"],
                           DOCKER_CONFIG=env["DOCKER_CONFIG"])
-        stdout, logs, export = run(cmd, direct_env, samples)
+        if worker.provider == "apple":
+            stdout, logs, export = apple_export(cmd, output, direct_env, invoke)
+            if output.is_symlink() or not output.is_file():
+                raise ValueError("Expected a regular Apple OCI archive")
+        else:
+            stdout, logs, export = invoke("export", cmd, direct_env)
         logs += "\n" + stdout
-        info, _, verification = run([CLI, "verify-image", output, TARGET], env, samples)
+        info, _, verification = invoke("verify-image", [CLI, "verify-image", output, TARGET], env)
         checked = json.loads(info)
         digest = checked["manifest_digest"]
         if worker.provider != "apple":
@@ -145,8 +251,8 @@ def build(side, worker, source, plan, work, env, pooled):
         result = dict(export_ms=export, verify_ms=verification, verified_ms=export + verification)
     else:
         output = work / "layout"
-        digest, logs, elapsed = run([CLI, "build", source, TARGET, output, *worker.flags,
-                                     "--approve", plan["approval"]], env, samples)
+        cmd = [CLI, "build", source, TARGET, output, *worker.flags, "--approve", plan["approval"]]
+        digest, logs, elapsed = invoke("build", cmd, env)
         result = dict(verified_ms=elapsed)
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         raise ValueError("Expected a manifest digest")
@@ -156,7 +262,7 @@ def build(side, worker, source, plan, work, env, pooled):
         result["archive_bytes"] = output.stat().st_size
     if pooled is not None:
         pooled[side].extend(samples)
-    transferred = re.findall(r"transferring context: ([^ ]+) done", logs)
+    transferred = context_transfers(logs)
     return dict(result, manifest_digest=digest, cache=cache(logs), context_transfers=transferred,
                 fixture_digest=inspect_fixture(output, source, digest), foreground=foreground(samples))
 
@@ -179,6 +285,19 @@ def host_memory():
         return dict(pressure_level=int(data[0]), swap=data[1])
 
 
+def write_edit(target, original, seed, trial, *, preserve):
+    data = original + f"\n// NativeBuild {seed:016x} {trial:06d}\n".encode()
+    if preserve:
+        before = target.stat()
+        if trial and len(data) != before.st_size:
+            raise ValueError("Expected fixed-width edits")
+    target.write_bytes(data)
+    if preserve:
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+        if target.stat().st_mtime_ns != before.st_mtime_ns:
+            raise ValueError("Edited source timestamp changed")
+
+
 def compare(name, edit, args, worker, home, env, rng, identity):
     starts = ["direct", "native"] * (args.runs // 2)
     if args.runs % 2:
@@ -198,18 +317,33 @@ def compare(name, edit, args, worker, home, env, rng, identity):
     for folder in source.rglob("*"):
         if folder.is_dir():
             shutil.copystat(fixture / folder.relative_to(source), folder)
-    original = (source / edit).read_text()
+    target = source / edit
+    original = target.read_bytes()
+    preserved = worker.scenario == "preserved"
+    edited = preserved or worker.scenario == "edited"
+    seen_approvals, seen_digests = set(), set()
+    if preserved:
+        # Check the copied inputs before adding a fixed-width sentinel to the initial pair.
+        baseline = worker.review(source, env)
+        if baseline["worker_identity"] != identity or baseline["context"] != review["context"]:
+            raise ValueError("Worker or initial fixture changed")
+        seen_approvals.add(baseline["approval"])
+        seen_digests.add(baseline["context"]["digest"])
     pooled = {"direct": [], "native": []}
     before = host_memory()
     for trial, first in enumerate(["direct", *starts]):
         with tempfile.TemporaryDirectory(dir=home) as tmp:
             work = Path(tmp)
-            if trial and worker.scenario == "edited":
-                (source / edit).write_text(original + f"\n// NativeBuild {args.seed:016x} {trial:06d}\n")
+            if preserved or (edited and trial):
+                write_edit(target, original, args.seed, trial, preserve=preserved)
             plan = worker.review(source, env)
             ctx = plan["context"]
-            if plan["worker_identity"] != review["worker_identity"] or (not trial and ctx != review["context"]):
+            if plan["worker_identity"] != identity or (not trial and not preserved and ctx != review["context"]):
                 raise ValueError("Worker or initial fixture changed")
+            if edited and (plan["approval"] in seen_approvals or ctx["digest"] in seen_digests):
+                raise ValueError("Expected fresh approval and context digest for every edit")
+            seen_approvals.add(plan["approval"])
+            seen_digests.add(ctx["digest"])
             row = dict(first=first, source_digest=ctx["digest"], context_bytes=ctx["bytes"],
                        files=len(ctx["files"]))
             for side in [first, "native" if first == "direct" else "direct"]:
@@ -220,7 +354,7 @@ def compare(name, edit, args, worker, home, env, rng, identity):
             if row["direct"]["fixture_digest"] != row["native"]["fixture_digest"]:
                 raise ValueError("Fixture runtime settings or assets differ between routes")
             rows.append(row)
-    if len({r["source_digest"] for r in rows}) != (args.runs + 1 if worker.scenario == "edited" else 1):
+    if not edited and len(seen_digests) != 1:
         raise ValueError("Context digests disagree with the scenario")
     initial = rows.pop(0)
     direct = median(rows, "direct", "verified_ms")
@@ -267,7 +401,7 @@ def main():
                    DOCKER_CONFIG=str(config), NATIVEBUILD_HOME=str(home / "state"))
         plan = worker.review(ROOT / "fixtures/sqlite-web", env)
         identity = plan["worker_identity"]
-        program = Path(identity["cli"]["path"])
+        program = reviewed_program(identity)
         info = dict(worker=args.worker, scenario=args.scenario, seed=args.seed, platform=TARGET,
                     host=platform.machine(), python=platform.python_version(),
                     worker_identity=hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest(),
@@ -284,6 +418,10 @@ def main():
                         buildx=run(docker + ["buildx", "version"], env)[0])
         else:
             info["client_version"] = run([program, "--version"], env)[0]
+            if worker.provider == "buildkit":
+                info["worker_platforms"] = buildkit_platforms(program, worker.socket, env)
+            else:
+                info["export_method"] = identity["export_method"]
         print(json.dumps(info), flush=True)
         rng = random.Random(args.seed)
         for name, edit in [("sqlite-web", "app.js"), ("postgres-suite", "total.mjs")]:
@@ -294,5 +432,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+    except BuildFailure as error:
         sys.exit(f"Image benchmark incomplete. {error}")
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        sys.exit(f"Image benchmark incomplete. {type(error).__name__}")

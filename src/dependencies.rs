@@ -177,6 +177,10 @@ fn check(cancelled: &mut dyn FnMut() -> R<bool>) -> R<()> {
 #[cfg(target_os = "macos")]
 pub(crate) fn clone_tree(src: &Path, dst: &Path) -> R<bool> {
     use std::ffi::CString;
+    #[cfg(test)]
+    if UNSUPPORTED_CLONE.replace(false) {
+        return Ok(false);
+    }
     let from = CString::new(src.as_os_str().as_encoded_bytes())?;
     let to = CString::new(dst.as_os_str().as_encoded_bytes())?;
     // Both NUL-terminated paths stay alive throughout the synchronous call.
@@ -189,6 +193,27 @@ fn copy_modules(src: &Path, dst: &Path, cancelled: &mut impl FnMut() -> R<bool>)
 
 pub fn app_modules(src: &Path, dst: &Path, mut cancelled: impl FnMut() -> R<bool>) -> R<()> {
     copy_tree(src, dst, true, &mut cancelled)
+}
+
+// Reuse misses need a digest. A successful clone can validate every entry
+// while hashing. An unsupported clone still takes the ordinary copying walk.
+pub(crate) fn app_modules_digest(
+    src: &Path,
+    dst: &Path,
+    mut cancelled: impl Fn() -> R<bool>,
+) -> R<String> {
+    #[cfg(target_os = "macos")]
+    if src.symlink_metadata()?.is_dir() && clone_tree(src, dst)? {
+        return crate::node::tree_hash::cloned_app_digest(dst, &cancelled);
+    }
+    walk(
+        dst,
+        true,
+        false,
+        &mut cancelled,
+        vec![(src.to_owned(), dst.to_owned())],
+    )?;
+    crate::node::tree_hash::digest(dst, &cancelled)
 }
 
 fn copy_tree(src: &Path, dst: &Path, app: bool, cancelled: &mut impl FnMut() -> R<bool>) -> R<()> {
@@ -206,6 +231,33 @@ fn copy_tree(src: &Path, dst: &Path, app: bool, cancelled: &mut impl FnMut() -> 
     )
 }
 
+// A cloned installation needs validation only. An unexpected entry (including
+// a .bin link) sends the entire directory back through the ordinary walk.
+#[cfg(target_os = "macos")]
+fn cloned_children(
+    dir: &Path,
+    pending: &mut Vec<(PathBuf, PathBuf)>,
+    poll: &mut impl FnMut() -> R<()>,
+) -> R<bool> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let saved = pending.len();
+    let mut status = Ok(());
+    let count = crate::core::directory::read_entries(dir, |name, is_dir| {
+        status = poll();
+        status.as_ref().ok()?;
+        if is_dir {
+            let child = dir.join(OsStr::from_bytes(name));
+            pending.push((child.clone(), child));
+        }
+        Some(())
+    });
+    if count.is_none() {
+        pending.truncate(saved);
+    }
+    status.map(|()| count.is_some())
+}
+
 fn walk(
     dst: &Path,
     app: bool,
@@ -213,9 +265,12 @@ fn walk(
     cancelled: &mut dyn FnMut() -> R<bool>,
     mut pending: Vec<(PathBuf, PathBuf)>,
 ) -> R<()> {
+    // Only the clone root can dispatch workers. Each worker starts strictly below it.
+    let mut split = cloned && pending.len() == 1 && pending[0].0 == dst;
+    let mut next = ["next", "dist", "esm"].into_iter();
     let mut links = Vec::new();
     let mut dir_modes = Vec::new();
-    let mut poll = Instant::now();
+    let mut last_poll = Instant::now();
     while let Some((from, to)) = pending.pop() {
         if !from.symlink_metadata()?.is_dir() {
             return Err("Expected an npm modules directory".into());
@@ -226,46 +281,77 @@ fn walk(
                 dir_modes.push((to.clone(), from.symlink_metadata()?.permissions()));
             }
         }
-        for entry in fs::read_dir(&from)? {
-            if poll.elapsed() >= Duration::from_millis(50) {
+        let mut poll = || -> R<()> {
+            if last_poll.elapsed() >= Duration::from_millis(50) {
                 check(cancelled)?;
-                poll = Instant::now();
+                last_poll = Instant::now();
             }
-            let entry = entry?;
-            let src = entry.path();
-            let meta = src.symlink_metadata()?;
-            if meta.is_dir() {
-                pending.push((src, to.join(entry.file_name())));
-            } else if meta.is_file() && meta.nlink() == 1 {
-                if !cloned {
-                    fs::copy(src, to.join(entry.file_name()))?;
+            Ok(())
+        };
+        #[cfg(target_os = "macos")]
+        let validated = cloned && cloned_children(&from, &mut pending, &mut poll)?;
+        #[cfg(not(target_os = "macos"))]
+        let validated = false;
+        if !validated {
+            for entry in fs::read_dir(&from)? {
+                poll()?;
+                let entry = entry?;
+                let src = entry.path();
+                let meta = src.symlink_metadata()?;
+                if meta.is_dir() {
+                    pending.push((src, to.join(entry.file_name())));
+                } else if meta.is_file() && meta.nlink() == 1 {
+                    if !cloned {
+                        fs::copy(src, to.join(entry.file_name()))?;
+                    }
+                } else if app && meta.is_symlink() && from.ends_with(".bin") {
+                    let target = fs::read_link(&src)?;
+                    if target.is_absolute() {
+                        return Err("Expected relative npm bin link".into());
+                    }
+                    let dst = to.join(entry.file_name());
+                    links.push(dst.clone());
+                    if !cloned {
+                        std::os::unix::fs::symlink(target, dst)?;
+                    }
+                } else {
+                    return Err("Unexpected link or special file in npm modules".into());
                 }
-            } else if app && meta.is_symlink() && from.ends_with(".bin") {
-                let target = fs::read_link(&src)?;
-                if target.is_absolute() {
-                    return Err("Expected relative npm bin link".into());
-                }
-                let dst = to.join(entry.file_name());
-                links.push(dst.clone());
-                if !cloned {
-                    std::os::unix::fs::symlink(target, dst)?;
-                }
-            } else {
-                return Err("Unexpected link or special file in npm modules".into());
             }
         }
-        // Split once at the clone root. Every bin target already exists, even across chunks.
-        if cloned && from == dst && pending.len() > 64 {
-            crate::node::tree_hash::parallel(&pending, &mut *cancelled, |dirs, stop| {
-                walk(
-                    dst,
-                    app,
-                    true,
-                    &mut || Ok(stop.load(std::sync::atomic::Ordering::Relaxed)),
-                    dirs.to_vec(),
-                )
-                .map_err(|e| std::io::Error::other(e.to_string()))
-            })?;
+        if !split {
+            continue;
+        }
+        // Validate the Next parents here so even small installs can share their
+        // largest subtrees. Only descend into directories already checked above.
+        if let Some(name) = next.next().filter(|_| app) {
+            let child = from.join(name);
+            if let Some(i) = pending.iter().position(|(path, _)| path == &child) {
+                let dir = pending.swap_remove(i);
+                pending.push(dir);
+                continue;
+            }
+        }
+        split = false;
+        let expanded = app && from != dst;
+        if pending.len() > 64 || (expanded && pending.len() >= 8) {
+            check(cancelled)?;
+            let min_chunk = if expanded { 1 } else { 64 };
+            crate::node::tree_hash::parallel(
+                &pending,
+                min_chunk,
+                &mut *cancelled,
+                |dirs, stop| {
+                    walk(
+                        dst,
+                        app,
+                        true,
+                        &mut || Ok(stop.load(std::sync::atomic::Ordering::Relaxed)),
+                        dirs.to_vec(),
+                    )
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+                },
+            )?;
             pending.clear();
         }
     }
@@ -374,6 +460,12 @@ pub fn install(
     Ok(false)
 }
 
+// Fail exactly one clone on this test thread without depending on the volume.
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    pub(crate) static UNSUPPORTED_CLONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,6 +503,80 @@ mod tests {
         Ok(true)
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unsupported_clone_copies_and_validates_before_hashing() -> R<()> {
+        use std::os::unix::fs::symlink;
+        let tmp = tempdir()?;
+        let src = tmp.path().join("node_modules");
+        fs::create_dir_all(src.join(".bin"))?;
+        fs::write(src.join("cli"), "original")?;
+        symlink(".././cli", src.join(".bin/tool"))?;
+        let copy = |name: &str| {
+            UNSUPPORTED_CLONE.set(true);
+            let result = app_modules_digest(&src, &tmp.path().join(name), || Ok(false));
+            assert!(!UNSUPPORTED_CLONE.get(), "clone was never attempted");
+            result
+        };
+        let expected = crate::node::tree_hash::cloned_app_digest(&src, &|| Ok(false))?;
+        assert_eq!(copy("fallback")?, expected);
+        let bin = tmp.path().join("fallback/.bin/tool");
+        assert_eq!(fs::read_link(&bin)?.as_os_str(), ".././cli");
+        fs::write(bin, "private")?;
+        assert_eq!(fs::read(src.join("cli"))?, b"original");
+
+        // A generic artifact digest accepts this local alias. The npm walk must not.
+        symlink("cli", src.join("alias"))?;
+        assert!(copy("alias-copy").is_err());
+        fs::remove_file(src.join("alias"))?;
+        fs::hard_link(src.join("cli"), src.join("second"))?;
+        assert!(copy("linked-copy").is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cloned_directory_batches_discard_partial_results_and_propagate_cancellation() -> R<()> {
+        let parent = tempdir()?;
+        let root = parent.path().join("modules");
+        fs::create_dir(&root)?;
+        for i in 0..64 {
+            fs::create_dir(root.join(format!("package-{i}")))?;
+        }
+        fs::write(root.join("regular"), "data")?;
+        let previous = vec![(parent.path().to_owned(), parent.path().to_owned())];
+        let mut pending = previous.clone();
+        if cloned_children(&root, &mut pending, &mut || Ok(()))? {
+            assert_eq!(pending.len(), 65);
+            assert!(pending[1..].iter().all(|(a, b)| a == b && a.is_dir()));
+            pending.truncate(1);
+            let mut visits = 0;
+            let error = cloned_children(&root, &mut pending, &mut || {
+                visits += 1;
+                if visits == 8 {
+                    return Err("interrupted".into());
+                }
+                Ok(())
+            });
+            assert_eq!(error.unwrap_err().to_string(), "interrupted");
+            assert_eq!(pending, previous);
+        }
+
+        let alias = root.join("alias");
+        fs::hard_link(root.join("regular"), &alias)?;
+        assert!(!cloned_children(&root, &mut pending, &mut || Ok(()))?);
+        assert_eq!(pending, previous);
+        fs::remove_file(&alias)?;
+        std::os::unix::fs::symlink("regular", &alias)?;
+        assert!(!cloned_children(&root, &mut pending, &mut || Ok(()))?);
+        assert_eq!(pending, previous);
+        fs::remove_file(&alias)?;
+        nix::unistd::mkfifo(&alias, nix::sys::stat::Mode::S_IRUSR)?;
+        assert!(!cloned_children(&root, &mut pending, &mut || Ok(()))?);
+        assert_eq!(pending, previous);
+        Ok(())
+    }
+
     #[test]
     fn copied_npm_bin_links_must_stay_inside_the_destination() -> R<()> {
         let tmp = tempdir()?;
@@ -421,6 +587,14 @@ mod tests {
         let link = root.join(".bin/tool");
         std::os::unix::fs::symlink("../pkg/cli", &link)?;
         app_modules(&root, &tmp.path().join("good"), || Ok(false))?;
+        let copied = tmp.path().join("reuse");
+        let digest = app_modules_digest(&root, &copied, || Ok(false))?;
+        assert_eq!(
+            digest,
+            crate::node::tree_hash::digest(&tmp.path().join("good"), &|| Ok(false))?
+        );
+        fs::write(copied.join(".bin/tool"), "private")?;
+        assert_eq!(fs::read(root.join("pkg/cli"))?, b"example");
         assert_eq!(
             fs::read_to_string(tmp.path().join("good/.bin/tool"))?,
             "example"
@@ -428,6 +602,7 @@ mod tests {
         fs::remove_file(&link)?;
         std::os::unix::fs::symlink("../../../app/node_modules/pkg/cli", &link)?;
         assert!(app_modules(&root, &tmp.path().join("bad"), || Ok(false)).is_err());
+        assert!(app_modules_digest(&root, &tmp.path().join("bad-reuse"), || Ok(false)).is_err());
         Ok(())
     }
 
@@ -465,6 +640,44 @@ mod tests {
         fs::write(temp.path().join("outside"), "outside")?;
         symlink("../../outside", &link)?;
         assert!(validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn small_next_clones_validate_parents_workers_and_bin_targets() -> R<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempdir()?;
+        let root = temp.path().join("node_modules");
+        fs::create_dir_all(root.join(".bin"))?;
+        for i in 0..10 {
+            fs::create_dir_all(root.join(format!("next/dist/esm/pkg-{i}")))?;
+        }
+        let tool = root.join("next/dist/esm/pkg-0/cli");
+        fs::write(&tool, "example")?;
+        symlink("../next/dist/esm/pkg-0/cli", root.join(".bin/tool"))?;
+        let validate = |cancelled| {
+            walk(
+                &root,
+                true,
+                true,
+                &mut || Ok(cancelled),
+                vec![(root.clone(), root.clone())],
+            )
+        };
+        validate(false)?;
+        assert!(validate(true).is_err());
+        let invalid = root.join("next/dist/esm/pkg-9/link");
+        fs::hard_link(&tool, &invalid)?;
+        assert!(validate(false).is_err());
+        fs::remove_file(&invalid)?;
+        for dir in ["next", "next/dist", "next/dist/esm", "next/dist/esm/pkg-9"] {
+            let link = root.join(dir).join("invalid");
+            symlink("missing", &link)?;
+            assert!(validate(false).is_err());
+            fs::remove_file(link)?;
+        }
+        fs::remove_file(tool)?;
+        assert!(validate(false).is_err());
         Ok(())
     }
 

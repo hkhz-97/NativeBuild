@@ -1,0 +1,66 @@
+name: Linux image parity
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BUILDKIT_VERSION: v0.35.2
+  RUST_VERSION: 1.97.1
+
+jobs:
+  images:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04-arm
+            architecture: arm64
+            buildkit: 57def7822b3159b49843bcce41adde80f5622d0f28352acd5779a082b6ab9eb1
+          - runner: ubuntu-24.04
+            architecture: amd64
+            buildkit: 4c4f173e211d644cc02b04f6af5701d570888edcc28509e2b2835fa1cff49b67
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: fixtures/quick-app/.node-version
+      - name: Install the pinned tools
+        env:
+          ARCHIVE: buildkit-${{ env.BUILDKIT_VERSION }}.linux-${{ matrix.architecture }}.tar.gz
+          DIGEST: ${{ matrix.buildkit }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libsqlite3-dev podman
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/$ARCHIVE" \
+            "https://github.com/moby/buildkit/releases/download/$BUILDKIT_VERSION/$ARCHIVE"
+          echo "$DIGEST  $RUNNER_TEMP/$ARCHIVE" | sha256sum --check
+          sudo tar -xzf "$RUNNER_TEMP/$ARCHIVE" -C /usr/local
+      - name: Build and test the CLI
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/private"
+          export TMPDIR="$RUNNER_TEMP/private"
+          cargo build --release --locked
+          cargo test --locked
+      - name: Start a standalone BuildKit worker
+        run: |
+          sudo mkdir -p /run/nativebuild
+          sudo sh -c 'buildkitd --addr unix:///run/nativebuild/buildkitd.sock --group "$0" > /run/nativebuild/log 2>&1 &' "$(id -g)"
+          timeout 30 sh -c 'until buildctl --addr unix:///run/nativebuild/buildkitd.sock debug workers; do sleep 1; done'
+      - name: Compare both routes
+        run: |
+          for fixture in sqlite-web postgres-suite; do
+            python3 -B tests/ci/linux_images.py reference "$fixture" "$RUNNER_TEMP/reference.json"
+            python3 -B tests/ci/linux_images.py candidate "$fixture" "$RUNNER_TEMP/candidate.json" \
+              --socket /run/nativebuild/buildkitd.sock
+            python3 -B tools/ci_parity.py "$RUNNER_TEMP/reference.json" "$RUNNER_TEMP/candidate.json"
+          done

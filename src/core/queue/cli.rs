@@ -100,6 +100,20 @@ fn display(out: &mut impl Write, queue: &Value, json: bool) -> io::Result<()> {
                 row["priority"].as_str().unwrap_or("-")
             )?;
         }
+        if let Some(services) = queue["services"].as_array().filter(|rows| !rows.is_empty()) {
+            writeln!(out, "SERVICE\tCHECKOUT\tPHASE\tMILLICORES\tMEMORY MiB")?;
+            for row in services {
+                writeln!(
+                    out,
+                    "{:.12}\t{:.12}\t{}\t{}\t{}",
+                    row["service"].as_str().unwrap_or("-"),
+                    row["checkout"].as_str().unwrap_or("-"),
+                    row["phase"].as_str().unwrap_or("-"),
+                    row["millicores"],
+                    row["memory_mib"]
+                )?;
+            }
+        }
     }
     out.flush()
 }
@@ -166,5 +180,31 @@ fn observe(home: &Path, watch: bool, json: bool) -> R<u8> {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn service_rows_are_separate_from_request_slots() -> io::Result<()> {
+        let mut queue = json!({"requests":[]});
+        let header = "REQUEST\tRUN\tTASK\tSTATUS\tREASON\tPRIORITY\n";
+        let mut out = Vec::new();
+        display(&mut out, &queue, false)?;
+        assert_eq!(out, header.as_bytes());
+        queue["services"] = json!([{
+            "service":"1234567890abcdef","checkout":"abcdef1234567890",
+            "phase":"retained","millicores":2000,"memory_mib":2048
+        }]);
+        out.clear();
+        display(&mut out, &queue, false)?;
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("{header}SERVICE\tCHECKOUT\tPHASE\tMILLICORES\tMEMORY MiB\n1234567890ab\tabcdef123456\tretained\t2000\t2048\n")
+        );
+        Ok(())
     }
 }

@@ -1,5 +1,3 @@
-//! A verification owns one grant. Its serial stages reuse capacity and
-//! retain their exclusive resources through publication and cleanup.
 use crate::{detect, R};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -9,14 +7,35 @@ use std::path::Path;
 pub enum Verification {
     Sqlite,
     Application,
+    Preflight,
     Database,
     Workflow,
+}
+
+pub(super) fn preflight_overlap(tasks: &Value, scheduler: &Value, project: &Value) -> bool {
+    let shared = tasks["typecheck"]["exclusive"]
+        .as_array()
+        .is_some_and(|keys| {
+            ["lint", "test"].iter().any(|&name| {
+                tasks[name]["exclusive"]
+                    .as_array()
+                    .is_some_and(|other| keys.iter().any(|key| other.contains(key)))
+            })
+        });
+    scheduler["enabled"] == true
+        && scheduler["strategy"] == "static"
+        && scheduler["max_concurrent"].as_u64().unwrap() >= 2
+        && project["max_concurrent"].as_u64().unwrap() >= 2
+        && !shared
 }
 
 impl Verification {
     // Read only the shape before admission. Recheck against the actual job
     // prepared from the approved snapshot before executing a child.
     pub fn preview(root: &Path, task: &str) -> R<Self> {
+        if task == crate::node::app::PREFLIGHT_TASK {
+            return Ok(Self::Preflight);
+        }
         let manifest = detect::manifest(root)?;
         let scripts = &manifest["scripts"];
         Ok(
@@ -41,6 +60,7 @@ impl Verification {
                 "migrate", "ready", "restart", "test", "worker", "output", "cleanup",
             ],
             Self::Application => &["lint", "typecheck", "test", "build"],
+            Self::Preflight => &["lint", "typecheck", "test"],
             Self::Database => &["lint", "typecheck", "integration", "build"],
         }
     }
@@ -48,6 +68,7 @@ impl Verification {
     pub fn reserve(self, tasks: &Value, parent: &mut Value, sources: &mut Value) {
         let mut keys = BTreeSet::new();
         let mut memory = 0;
+        let mut parallel_memory = 0;
         let mut workers = parent["max_workers"].as_u64().unwrap();
         // An integration stage runs the test suite against a migrated DB.
         let policies = self
@@ -65,7 +86,12 @@ impl Verification {
                 workers = workers.min(cap);
             }
             let default = if name == "typecheck" { 256 } else { 1024 };
-            memory = memory.max(child["estimated_memory_mib"].as_u64().unwrap_or(default));
+            let estimate = child["estimated_memory_mib"].as_u64().unwrap_or(default);
+            if name == "typecheck" && parent["preflight_overlap"] == true {
+                parallel_memory = estimate;
+            } else {
+                memory = memory.max(estimate);
+            }
         }
         parent["workflow_stages"] = json!(self.stages());
         if !keys.is_empty() {
@@ -85,7 +111,7 @@ impl Verification {
         }
         // Keep the full-check default when the parent has no explicit estimate.
         // The adaptive planner takes the maximum of that and this floor.
-        parent["stage_memory_mib"] = json!(memory);
+        parent["stage_memory_mib"] = json!(memory + parallel_memory);
     }
 }
 

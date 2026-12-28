@@ -10,13 +10,13 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use tar::EntryType;
 
-const INDEX: &str = "application/vnd.oci.image.index.v1+json";
-const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
-const CONFIG: &str = "application/vnd.oci.image.config.v1+json";
-const RAW: &str = "application/vnd.oci.image.layer.v1.tar";
-const GZIP: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
-const MAX_ARCHIVE: u64 = 8 << 30;
-const MAX_JSON: u64 = 8 << 20;
+pub(super) const INDEX: &str = "application/vnd.oci.image.index.v1+json";
+pub(super) const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+pub(super) const CONFIG: &str = "application/vnd.oci.image.config.v1+json";
+pub(super) const RAW: &str = "application/vnd.oci.image.layer.v1.tar";
+pub(super) const GZIP: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
+pub(super) const MAX_ARCHIVE: u64 = 8 << 30;
+pub(super) const MAX_JSON: u64 = 8 << 20;
 const MAX_EXPANDED: u64 = 16 << 30;
 
 fn hex(s: &str) -> bool {
@@ -25,7 +25,7 @@ fn hex(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
-fn regular(path: &Path) -> R<File> {
+pub(super) fn regular(path: &Path) -> R<File> {
     if !path.symlink_metadata()?.is_file() {
         return Err("Expected a regular OCI file".into());
     }
@@ -127,7 +127,7 @@ fn blob(layout: &Path, desc: &Value) -> R<File> {
     Ok(file)
 }
 
-fn document(file: File) -> R<(Value, String)> {
+pub(super) fn document(file: File) -> R<(Value, String)> {
     let mut bytes = Vec::new();
     file.take(MAX_JSON + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_JSON {
@@ -139,7 +139,7 @@ fn document(file: File) -> R<(Value, String)> {
     ))
 }
 
-fn referenced(layout: &Path, desc: &Value) -> R<Value> {
+pub(super) fn referenced(layout: &Path, desc: &Value) -> R<Value> {
     let (value, digest) = document(blob(layout, desc)?)?;
     if desc["digest"] != digest {
         return Err("OCI document digest mismatch".into());
@@ -213,7 +213,7 @@ fn layer(layout: &Path, desc: &Value, diff_id: &Value, remaining: &mut u64) -> R
 }
 
 // Directory exports get the same closed set of paths as archive exports.
-fn inventory(layout: &Path) -> R<HashSet<String>> {
+pub(super) fn inventory(layout: &Path) -> R<HashSet<String>> {
     let mut blobs = HashSet::new();
     for dir in ["", "blobs", "blobs/sha256"] {
         let path = if dir.is_empty() {

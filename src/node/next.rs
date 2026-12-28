@@ -4,10 +4,13 @@ use crate::{detect, R};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+mod lockfile;
+
 const NATIVE_VERSION: &str = "7.0.2";
-const HEAP: &str = "--max-old-space-size=4096";
+pub(super) const HEAP: &str = "--max-old-space-size=4096";
 
 pub fn supported(scripts: &BTreeMap<String, String>) -> Option<bool> {
     if scripts.contains_key("pretypecheck") || scripts.contains_key("posttypecheck") {
@@ -88,6 +91,12 @@ fn native_compiler(root: &Path) -> R<PathBuf> {
     Ok(binary)
 }
 
+fn declaration(manifest: &Value, name: &str) -> Option<&'static str> {
+    ["dependencies", "devDependencies"]
+        .into_iter()
+        .find(|key| manifest[*key][name].is_string())
+}
+
 pub(super) fn local_tool(
     modules: &Path,
     manifest: &Value,
@@ -95,9 +104,7 @@ pub(super) fn local_tool(
     name: &str,
     file: &str,
 ) -> R<(PathBuf, String)> {
-    let section = ["dependencies", "devDependencies"]
-        .into_iter()
-        .find(|key| manifest[*key][name].is_string())
+    let section = declaration(manifest, name)
         .ok_or_else(|| format!("Expected a declared {name} dependency"))?;
     if manifest[section][name] != lock["packages"][""][section][name] {
         return Err(format!("The {name} declaration differs from package-lock.json").into());
@@ -108,13 +115,86 @@ pub(super) fn local_tool(
     Ok((entry(modules, name, file, version)?, version.into()))
 }
 
+// A single inline test invocation resolves the same lock twice, first from
+// the checkout and then from the independent snapshot. Keep only the pure
+// parse result and its inputs until the second read. Never reuse tool checks.
+enum LockReview {
+    Inspect,
+    Parsed {
+        bytes: Vec<u8>,
+        dependencies: Value,
+        dev_dependencies: Value,
+        lock: Value,
+    },
+}
+
+thread_local! {
+    static REVIEW: std::cell::Cell<Option<LockReview>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn with_lock_review<T>(run: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REVIEW.set(None);
+        }
+    }
+
+    let _reset = Reset;
+    REVIEW.set(Some(LockReview::Inspect));
+    run()
+}
+
+fn parse_lock(bytes: Vec<u8>, manifest: &Value) -> serde_json::Result<Value> {
+    match REVIEW.take() {
+        // Bound the bytes retained while the operator reviews the plan.
+        Some(LockReview::Inspect) if bytes.len() <= 4 * 1024 * 1024 => {
+            let lock = lockfile::read(&bytes, manifest)?;
+            REVIEW.set(Some(LockReview::Parsed {
+                bytes,
+                dependencies: manifest["dependencies"].clone(),
+                dev_dependencies: manifest["devDependencies"].clone(),
+                lock: lock.clone(),
+            }));
+            Ok(lock)
+        }
+        Some(LockReview::Parsed {
+            bytes: previous,
+            dependencies,
+            dev_dependencies,
+            lock,
+        }) if previous == bytes
+            && dependencies == manifest["dependencies"]
+            && dev_dependencies == manifest["devDependencies"] =>
+        {
+            Ok(lock)
+        }
+        _ => lockfile::read(&bytes, manifest),
+    }
+}
+
+// Resolved once per inspection or preparation, never retained in a task plan.
+pub struct Packages {
+    pub(super) manifest: Value,
+    pub(super) lock: Value,
+}
+
 impl Check {
     pub fn project(source: &Path, project: &Path, heap: bool) -> R<Self> {
+        Ok(Self::resolve(source, project, heap, || detect::manifest(source))?.0)
+    }
+
+    pub fn resolve(
+        source: &Path,
+        project: &Path,
+        heap: bool,
+        load_manifest: impl FnOnce() -> R<Value>,
+    ) -> R<(Self, Packages)> {
         let modules = project.canonicalize()?.join("node_modules");
         if !modules.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             return Err("Next checks require an existing local npm installation".into());
         }
-        let manifest = detect::manifest(source)?;
+        let manifest = load_manifest()?;
         let lockfile = source.join("package-lock.json");
         if !source
             .join("tsconfig.json")
@@ -128,11 +208,11 @@ impl Check {
                 "Next checks require tsconfig.json and package-lock.json (up to 32 MiB)".into(),
             );
         }
-        let lock: Value = serde_json::from_slice(&fs::read(lockfile)?)?;
+        let lock = parse_lock(fs::read(lockfile)?, &manifest)?;
         let local = |name: &str, file: &str| local_tool(&modules, &manifest, &lock, name, file);
         let (next, next_version) = local("next", "dist/bin/next")?;
         let (compiler, version) = local("typescript", "bin/tsc")?;
-        Ok(Self {
+        let check = Self {
             node: detect::tool("node", project).ok_or("Missing trusted Node executable on PATH")?,
             modules,
             next,
@@ -141,7 +221,8 @@ impl Check {
             version,
             heap,
             fast: false,
-        })
+        };
+        Ok((check, Packages { manifest, lock }))
     }
 
     pub fn fast(&self, project: &Path) -> R<Self> {
@@ -171,15 +252,33 @@ impl Check {
         format!("installed next@{} typegen then {heap}{flavor} typescript@{} --noEmit (private incremental state)", self.next_version, self.version)
     }
 
-    pub fn configure(&self, cmd: &mut std::process::Command, work: &Path) -> R<()> {
+    pub fn configure(
+        &self,
+        cmd: &mut std::process::Command,
+        work: &Path,
+        allow_pool: bool,
+    ) -> R<()> {
         std::os::unix::fs::symlink(&self.modules, work.join("node_modules"))?;
         if self.fast {
             incremental_flags(cmd, crate::incremental::INFO);
         } else {
-            project_compiler(cmd, &self.compiler, self.heap, crate::incremental::INFO);
+            // tsc enables Node's bytecode cache in TMPDIR. This one-shot snapshot
+            // is removed after checking, so only the TS build info can be reused.
+            cmd.env("NODE_DISABLE_COMPILE_CACHE", "1");
+            project_compiler(
+                cmd,
+                &self.compiler,
+                self.heap,
+                crate::incremental::INFO,
+                allow_pool,
+            );
         }
         Ok(())
     }
+}
+
+fn compiler_pool(allow_pool: bool, apple_silicon: bool, cores: usize) -> Option<&'static str> {
+    (allow_pool && apple_silicon && cores >= 10).then_some("--v8-pool-size=8")
 }
 
 pub(super) fn project_compiler(
@@ -187,10 +286,17 @@ pub(super) fn project_compiler(
     compiler: &Path,
     heap: bool,
     info: &str,
+    allow_pool: bool,
 ) {
     if heap {
         cmd.env("NODE_OPTIONS", HEAP);
     }
+    // Keep Node defaults for managed jobs sharing the scheduler CPU budget.
+    cmd.args(compiler_pool(
+        allow_pool,
+        cfg!(all(target_os = "macos", target_arch = "aarch64")),
+        std::thread::available_parallelism().map_or(0, usize::from),
+    ));
     cmd.arg(compiler);
     incremental_flags(cmd, info);
 }
@@ -199,16 +305,97 @@ fn incremental_flags(cmd: &mut std::process::Command, info: &str) {
     cmd.args(["--noEmit", "--incremental", "--tsBuildInfoFile", info]);
 }
 
-pub fn validate_generation(work: &Path) -> R<()> {
-    for name in ["next-env.d.ts", ".next/types/routes.d.ts"] {
-        let file = work.join(name);
+pub fn validate_generation(work: &Path) -> R<[PathBuf; 2]> {
+    let root = work.canonicalize()?;
+    let names = ["next-env.d.ts", ".next/types/routes.d.ts"];
+    let files = names.map(|name| root.join(name));
+    for (name, file) in names.into_iter().zip(&files) {
         if !file
             .symlink_metadata()
-            .is_ok_and(|m| m.is_file() && m.len() > 0)
-            || file.canonicalize()? != work.canonicalize()?.join(name)
+            .is_ok_and(|m| m.is_file() && m.nlink() == 1 && m.len() > 0)
+            || file.canonicalize()? != *file
         {
             return Err(format!("Next typegen did not produce {name}").into());
         }
     }
+    Ok(files)
+}
+
+#[test]
+fn generated_declarations_require_nonempty_private_files() -> R<()> {
+    let work = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    let root = work.path();
+    fs::create_dir_all(root.join(".next/types"))?;
+    fs::write(root.join("next-env.d.ts"), "env")?;
+    fs::write(root.join(".next/types/routes.d.ts"), "routes")?;
+    let alias = outside.path().join("alias");
+    for path in validate_generation(root)? {
+        fs::hard_link(&path, &alias)?;
+        assert!(validate_generation(root).is_err());
+        fs::remove_file(&alias)?;
+        fs::write(&path, "")?;
+        assert!(validate_generation(root).is_err());
+        fs::write(&path, "valid")?;
+    }
+    let types = root.join(".next/types");
+    fs::rename(&types, &alias)?;
+    std::os::unix::fs::symlink(&alias, types)?;
+    assert!(validate_generation(root).is_err());
     Ok(())
+}
+
+#[test]
+fn inline_lock_review_requires_identical_inputs_and_ends_on_error() {
+    use serde_json::json;
+
+    let bytes = br#"{"packages":{"node_modules/pkg":{"version":"1"}}}"#;
+    let manifest = json!({"dependencies":{"pkg":"1"}});
+    let parse = || parse_lock(bytes.to_vec(), &manifest).unwrap();
+    let expected = parse();
+    assert!(REVIEW.take().is_none());
+    with_lock_review(|| {
+        assert_eq!(parse(), expected);
+        // Distinguish a cache hit from an identical second parse.
+        let mut cached = REVIEW.take();
+        if let Some(LockReview::Parsed { lock, .. }) = &mut cached {
+            lock["marker"] = true.into();
+        }
+        REVIEW.set(cached);
+        assert_eq!(parse()["marker"], true);
+        assert!(REVIEW.take().is_none());
+        assert_eq!(parse(), expected);
+    });
+
+    let changed = br#"{"packages":{"node_modules/pkg":{"version":"2"}}}"#;
+    assert_eq!(bytes.len(), changed.len());
+    with_lock_review(|| {
+        parse();
+        let other = parse_lock(changed.to_vec(), &manifest).unwrap();
+        assert_eq!(other["packages"]["node_modules/pkg"]["version"], "2");
+    });
+    for section in ["dependencies", "devDependencies"] {
+        with_lock_review(|| {
+            parse_lock(bytes.to_vec(), &json!({section: {"pkg": "1"}})).unwrap();
+            let other = parse_lock(bytes.to_vec(), &json!({})).unwrap();
+            assert!(other["packages"].get("node_modules/pkg").is_none());
+        });
+    }
+
+    let result: Result<(), &str> = with_lock_review(|| {
+        parse();
+        Err("approval declined")
+    });
+    assert!(result.is_err());
+    assert!(REVIEW.take().is_none());
+}
+
+#[test]
+fn compiler_pool_only_expands_for_unmanaged_jobs_on_large_apple_silicon_hosts() {
+    assert_eq!(compiler_pool(true, true, 10), Some("--v8-pool-size=8"));
+    assert_eq!(compiler_pool(true, true, 16), Some("--v8-pool-size=8"));
+    assert_eq!(compiler_pool(true, true, 9), None);
+    assert_eq!(compiler_pool(true, true, 0), None);
+    assert_eq!(compiler_pool(true, false, 16), None);
+    assert_eq!(compiler_pool(false, true, 16), None);
 }

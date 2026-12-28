@@ -11,6 +11,8 @@ const HEAP: &str = "next typegen && NODE_OPTIONS=--max-old-space-size=4096 tsc -
 // Run deterministic stand-ins through the actual Node executable, without npm or network access.
 const NEXT: &str = r#"
 log("next");
+assert.equal(process.env.NODE_DISABLE_COMPILE_CACHE, undefined);
+assert.deepEqual(process.execArgv, []);
 assert.deepEqual(process.argv.slice(2), ["typegen"]);
 if (input === "typegen-error") process.exit(8);
 fs.mkdirSync(".next/types", {recursive:true});
@@ -20,8 +22,12 @@ if (input !== "missing-env") fs.writeFileSync("next-env.d.ts", input);
 
 const TSC: &str = r#"
 const args = process.argv.slice(2);
-assert(args.includes("--noEmit") && args.includes("--incremental"));
-assert(args.includes("--tsBuildInfoFile"));
+assert.equal(process.env.NODE_DISABLE_COMPILE_CACHE, "1");
+const mod = require("node:module");
+if (mod.enableCompileCache)
+    assert.equal(mod.enableCompileCache().status, mod.constants.compileCacheStatus.DISABLED);
+assert.deepEqual(process.execArgv, largerPool ? ["--v8-pool-size=8"] : []);
+assert.deepEqual(args, ["--noEmit", "--incremental", "--tsBuildInfoFile", ".nativebuild.tsbuildinfo"]);
 const info = args[args.indexOf("--tsBuildInfoFile") + 1];
 assert.equal(require("node:path").resolve(info), process.cwd() + "/.nativebuild.tsbuildinfo");
 log("tsc " + (fs.existsSync(info) ? fs.readFileSync(info,"utf8") : "cold"));
@@ -37,7 +43,20 @@ struct App(TempDir);
 
 impl App {
     fn new(script: &str) -> Self {
+        Self::with_scheduler(script, false)
+    }
+
+    fn with_scheduler(script: &str, scheduled: bool) -> Self {
         let app = Self(tempdir().unwrap());
+        if scheduled {
+            let state = app.0.path().join("state");
+            fs::create_dir(&state).unwrap();
+            fs::write(
+                state.join("config.json"),
+                r#"{"scheduler":{"enabled":true}}"#,
+            )
+            .unwrap();
+        }
         let root = app.root();
         fs::create_dir(&root).unwrap();
         let pin = Command::new("node")
@@ -57,6 +76,9 @@ impl App {
             "devDependencies":{"typescript":"5.9.3"}});
         app.write_manifest(&manifest);
         let mut packages = json!({"":manifest});
+        let larger_pool = !scheduled
+            && cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 10);
         for (name, version, entry, loader) in [
             ("next", "16.4.6", "dist/bin/next", NEXT),
             ("typescript", "5.9.3", "bin/tsc", TSC),
@@ -74,6 +96,7 @@ const fs=require("node:fs"), assert=require("node:assert/strict");
 const log = message => fs.appendFileSync({marker},message+"\n");
 assert(!process.env.FAKE_SECRET);
 const input=fs.readFileSync("input.ts","utf8");
+const largerPool = {larger_pool};
 "#
             );
             fs::write(&bin, prefix + loader).unwrap();
@@ -170,6 +193,15 @@ fn generates_types_before_each_check_and_preserves_good_cache_after_failure() {
 }
 
 #[test]
+fn scheduled_check_keeps_node_defaults_and_stops_after_failed_typegen() {
+    let app = App::with_scheduler(HEAP, true);
+    app.check("passed");
+    fs::write(app.root().join("input.ts"), "typegen-error").unwrap();
+    app.check("failed");
+    assert_eq!(app.trace(), "next\ntsc cold\nnext\n");
+}
+
+#[test]
 fn failed_or_incomplete_typegen_prevents_compilation() {
     let app = App::new(BASIC);
     for failure in ["typegen-error", "missing-routes", "missing-env"] {
@@ -197,6 +229,33 @@ fn changed_source_or_mismatched_installed_packages_cannot_use_approval() {
         assert!(!app.run(&token).status.success());
         app.rejected();
     }
+}
+
+#[test]
+fn lock_changes_affect_approval_even_for_unrelated_packages() {
+    let app = App::new(BASIC);
+    let path = app.root().join("package-lock.json");
+    let mut lock: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let initial = app.token().unwrap();
+    lock["packages"]["node_modules/unrelated"] = json!({"version":"1"});
+    fs::write(&path, lock.to_string()).unwrap();
+    let current = app.token().unwrap();
+    assert_ne!(initial, current);
+    assert!(!app.run(&initial).status.success());
+
+    for pointer in [
+        "/packages//dependencies/next",
+        "/packages//devDependencies/typescript",
+        "/packages/node_modules~1next/version",
+        "/packages/node_modules~1typescript/version",
+    ] {
+        let mut conflict = lock.clone();
+        *conflict.pointer_mut(pointer).unwrap() = json!("0.0.0");
+        fs::write(&path, conflict.to_string()).unwrap();
+        assert!(app.token().is_none(), "{pointer}");
+        assert!(!app.run(&current).status.success());
+    }
+    assert!(app.trace().is_empty());
 }
 
 #[test]
@@ -281,6 +340,7 @@ fn native_compiler_needs_distinct_approval_and_cache() {
 set -eu
 test -s .next/types/routes.d.ts
 test -z "${NODE_OPTIONS-}"
+test -z "${NODE_DISABLE_COMPILE_CACHE-}"
 test "$1" = "--noEmit"
 test "$2" = "--incremental"
 test "$3" = "--tsBuildInfoFile"

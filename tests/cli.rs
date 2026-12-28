@@ -31,6 +31,31 @@ fn write_package(root: &Path, script: &str) {
 }
 
 #[test]
+fn inspect_writes_a_complete_pretty_report_across_buffer_boundaries() {
+    let root = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    let mut scripts = json!({});
+    for i in 0..512 {
+        scripts[format!("package-script-{i}")] = json!("node script.js");
+    }
+    fs::write(
+        root.path().join("package.json"),
+        json!({"scripts": scripts}).to_string(),
+    )
+    .unwrap();
+    let output = cli(state.path())
+        .arg("inspect")
+        .arg(root.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stdout.len() > 8192);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["scripts"].as_array().unwrap().len(), 512);
+    assert_eq!(output.stdout, format!("{report:#}\n").as_bytes());
+}
+
+#[test]
 fn approval_is_bound_to_source_task_and_project() {
     let a = tempdir().unwrap();
     let b = tempdir().unwrap();

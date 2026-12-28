@@ -1,0 +1,53 @@
+services:
+  db:
+    image: example/database:16
+    pull_policy: missing
+    volumes:
+      - records:/data
+    healthcheck:
+      test: ["CMD", "check-ready"]
+      interval: 5s
+      timeout: 2s
+      retries: 5
+    networks:
+      default:
+        aliases: [storage]
+  migrate:
+    image: example/migrations:1
+    command: ["migrate"]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+  web:
+    build:
+      context: ./app
+      dockerfile: Dockerfile
+      target: preview
+    platform: linux/arm64
+    pull_policy: build
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    user: "1000:1000"
+    working_dir: /app
+    entrypoint: ["/app/start"]
+    command: ["serve", "--quiet"]
+    env_file: [preview.env]
+    environment:
+      MODE: development
+    restart: "on-failure:3"
+    ports:
+      - "127.0.0.1:${NB_EXAMPLE_PORT:-18080}:8080"
+    volumes:
+      - ./app:/source:ro
+    tmpfs: [/tmp]
+  diagnostics:
+    image: example/diagnostics:1
+    profiles: [tools]
+    depends_on: [web]
+networks:
+  default:
+    internal: true
+volumes:
+  records: {}
