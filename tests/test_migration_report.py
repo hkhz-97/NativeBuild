@@ -59,6 +59,12 @@ class Migration(unittest.TestCase):
                 self.assertTrue(any(reason in item for item in result["open"]), result["open"])
                 (self.project / name).unlink()
 
+    def test_buildx_call_fails(self):
+        (self.project / "image.sh").write_text("#!/bin/sh\ndocker buildx build .\n")
+        self.decide()
+        code, result = self.check()
+        self.assertEqual((code, result["docker_free"]), (1, False))
+
     def test_incomplete_or_stale_decisions_fail(self):
         choices = self.decide()
         name = next(iter(choices["decisions"]))

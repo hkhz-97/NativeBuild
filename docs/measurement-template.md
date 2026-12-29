@@ -2655,6 +2655,8 @@ The [CLI checks](../tests/check_compose_offline.py) use disposable inputs, a pri
 
 The [macOS driver](../tests/measure_compose.py) creates 100 services with 99 dependencies, a loopback port per service and an interpolated value from `.env`. It checks every service, port and edge, dependency order, environment source, redaction and stable output. One warm-up precedes 30 independent launches. Time sandbox launch through CLI exit, including JSON output. Exclude fixture setup, validation and cleanup. Record wall time low, median, nearest-rank p95 and peak, process-tree CPU and RSS low, median and peak, sample counts, missed readings and commands without samples. Investigate p95 above 500 ms. A changed input, state write or inconsistent plan fails the run.
 
+Run `python3 -B tests/check_compose_reference.py` on a Mac with Docker Desktop installed to compare the plans with Docker Compose. The engine can stay stopped.
+
 For the separate reference check, use a dedicated host with a recorded Docker Compose version. Use only synthetic inputs and a controlled environment. Capture `docker compose config --format json` for default discovery, ordered overrides, explicit file selection, enabled profiles and service targets. Compare effective commands, interpolation results, dependency conditions, mounts, aliases and ports as well as the service set. Normalize generated project prefixes and the absolute fixture root. Keep raw values out of the public report. Replay sanitized expectations with Docker absent and record every mismatch. Offline timing alone cannot establish reference parity.
 
 ### Verify stack reconciliation

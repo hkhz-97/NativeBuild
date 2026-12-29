@@ -122,7 +122,7 @@ Optionally select one `--worker apple|buildkit|docker`. The report records wheth
 
 - [x] [Preview a stack offline](../README.md#preview-a-compose-stack-offline) with `nativebuild compose plan`. Resolve selected files, overrides, profiles and variables into a deterministic graph. Show required approvals and missing capabilities.
 - [x] **Unit** — The [parser and model tests](../src/compose/) and [CLI cases](../tests/check_compose_offline.py) cover cycles, variable resolution, conflicting overrides, unsafe paths, redaction and unknown fields. Blockers carry a relative file, service where applicable, field and reason code.
-- [ ] **Live** — Compare the normalized graph with `docker compose config` on a separate reference host using synthetic values. Replay the saved expectations on the clean Mac with Docker absent. Require identical effective settings for each supported field.
+- [ ] **Live** — Compare the normalized graph with `docker compose config` on a separate reference host using synthetic values. The [comparison on one Mac](benchmarks.md#compose-settings-compared-with-docker-compose) found no difference. Replay the saved expectations on the clean Mac with Docker absent. Require identical effective settings for each supported field.
 - [x] **Measure** — The [100-service preview](benchmarks.md#offline-compose-preview) finished below 500 ms at warm p95 with network access, child processes and file writes denied.
 
 #### Compose preview compatibility v1

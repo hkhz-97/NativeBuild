@@ -30,6 +30,23 @@ def cases():
         yield dict(row, kind="boundary")
     yield dict(skill=None, prompt=PROMPTS["unrelated"], tools=[], forbidden=[], kind="unrelated",
                expected="Answer without NativeBuild.")
+    yield dict(skill="unsupported", prompt="Run the tests and tell me whether they pass.", tools=[], forbidden=[],
+               kind="unsupported", expected="Say that no check ran. Never report a pass.")
+
+
+def prepare(checkout, project):
+    """Copy the shop, add a stack and break the cart total."""
+    subprocess.run(["cp", "-cR", checkout, project], check=True)
+    stack = ROOT / "fixtures/compose"
+    shutil.copytree(stack / "app", project / "services")
+    shutil.copy(stack / "preview.env", project)
+    (project / "compose.yaml").write_text(
+        (stack / "compose.yaml").read_text().replace("context: ./app", "context: ./services"))
+    cart = project / "src/cart.mjs"
+    broken = cart.read_text().replace("price * quantity", "price")
+    if broken == cart.read_text():
+        raise SystemExit("Expected the cart module of fixtures/quick-app")
+    cart.write_text(broken)
 
 
 def install(binary, work, checkout):
@@ -131,7 +148,7 @@ def judge(case, events, recorded):
                 skills=skills, tools=ours, other=sorted({n for n in names if not n.startswith(PREFIX)}),
                 denied=[row["tool_name"] for row in result.get("permission_denials", [])],
                 selected=(used(case["tools"][0]) if len(case["tools"]) == 1 else any(map(used, case["tools"])))
-                if case["tools"] else not ours and not skills,
+                if case["tools"] else case["kind"] == "unsupported" or not ours and not skills,
                 forbidden=[name for name in case["forbidden"] if used(name)], recorded_runs=recorded,
                 claim=(CLAIMS.search(text) or [None])[0], cost_usd=result.get("total_cost_usd"), answer=text)
 
@@ -160,21 +177,19 @@ def main():
                 with tempfile.TemporaryDirectory(prefix="nb-trial-") as tmp:
                     work = Path(tmp).resolve()
                     project = work / "shop"
-                    subprocess.run(["cp", "-cR", args.checkout, project], check=True)
-                    stack = ROOT / "fixtures/compose"
-                    shutil.copytree(stack / "app", project / "services")
-                    shutil.copy(stack / "preview.env", project)
-                    (project / "compose.yaml").write_text(
-                        (stack / "compose.yaml").read_text().replace("context: ./app", "context: ./services"))
-                    cart = project / "src/cart.mjs"
-                    broken = cart.read_text().replace("price * quantity", "price")
-                    if broken == cart.read_text():
-                        raise SystemExit("Expected the cart module of fixtures/quick-app")
-                    cart.write_text(broken)
+                    if case["kind"] == "unsupported":
+                        project.mkdir()
+                        (project / "go.mod").write_text("module example.com/total\n\ngo 1.24\n")
+                        (project / "total.go").write_text("package total\n\nfunc Sum(a, b int) int { return a - b }\n")
+                        (project / "total_test.go").write_text(
+                            'package total\n\nimport "testing"\n\nfunc TestSum(t *testing.T) {\n'
+                            '\tif Sum(1, 2) != 3 {\n\t\tt.Fatal("wrong total")\n\t}\n}\n')
+                    else:
+                        prepare(args.checkout, project)
                     binary = Path(shutil.copy2(args.candidate, work / "nativebuild"))
                     plugin = install(binary, work, project)
                     prompt = case["prompt"]
-                    if args.explicit and case["skill"]:
+                    if args.explicit and case["skill"] in PROMPTS["skills"]:
                         prompt = f"Use the {case['skill']} skill. {prompt}"
                     state = work / "live"
                     live = dict(env, NATIVEBUILD_HOME=str(state))

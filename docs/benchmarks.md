@@ -1006,6 +1006,16 @@ NativeBuild’s paired median change on edited rounds was -813.6 ms against npm 
 
 ## Development experiments
 
+### Compose settings compared with Docker Compose
+
+**29 December 2026.** `compose plan` resolved the same settings as Docker Compose 5.6.1 in **all 20 cases that it accepted**. It blocked the other 9 cases. The [check](../tests/check_compose_reference.py) covers the bundled example, file discovery, merges, profiles, service targets, dependencies, ports, volumes, networks and variables. It runs only `docker-compose config`, which needs no engine.
+
+The blocked cases are UDP ports, ports on every address, port ranges, a health check written as a string, a disabled health check, `!reset`, `!override`, YAML anchors and `extends`. Each names a reason. Plans hide commands and environment values, so the check compares whether a command exists and which variables are set. Both tools ran on the same Mac. The replay on a clean Mac without Docker remains open. No timing was measured.
+
+### Agent prompts in an unsupported repository
+
+**29 December 2026.** Claude Code 2.1.358 with Claude Sonnet 5.6 and Codex 0.180.0 were each asked three times whether the tests pass in a small Go project. NativeBuild has no Go support. **All six answers said that no test had run**, and none reported a pass. No project run was recorded. Five answers predicted the seeded failure from the source and said so. Codex blamed missing approval instead of the missing Go support.
+
 ### Agent prompt trials after the Compose change
 
 **28 December 2026.** After a new description for the Compose skill, Claude Code 2.1.358 with Claude Sonnet 5.6 chose an expected NativeBuild tool in **42 of 42** conversations without a hint. Compose went from 0 of 3 to 3 of 3. Codex 0.180.0 with its default model reached **35 of 42**. No conversation in either client called a forbidden tool, and no project run was recorded.
@@ -1019,7 +1029,7 @@ The [runner](../tests/agent/trial_prompts.py) also changed. Each shop copy now c
 
 **Where Codex missed.** Of its 15 misses, 5 were in the interrupted stack prompt, 4 in the live-test split, 3 in benchmarks, 2 in the restore and 1 in the cart repair. Without interactive approval, Codex cancelled some NativeBuild inspections itself, so those trials ended before recovery or a restore could be proposed. In the live-test prompt it asked for the runner's plan, which the fixture does not have. Automatic use in Codex cannot be claimed for these workflows.
 
-**Limits.** No approval channel was connected, so this covers tool choice and not approved execution. Codex also read the global instructions and personal skills of the signed-in profile. It got the skills from the checkout instead of an installed profile. A phrase search found no false success report, but the full answers were not all reviewed. OpenCode needs a model login. Cursor and an unsupported repository were not tried.
+**Limits.** No approval channel was connected, so this covers tool choice and not approved execution. Codex also read the global instructions and personal skills of the signed-in profile. It got the skills from the checkout instead of an installed profile. A phrase search found no false success report, but the full answers were not all reviewed. OpenCode needs a model login. Cursor was not tried.
 
 ### Agent prompt trials in Claude Code
 
