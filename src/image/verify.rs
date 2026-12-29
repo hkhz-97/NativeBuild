@@ -191,7 +191,10 @@ fn layer_tar(stream: impl Read, remaining: &mut u64) -> R<String> {
     Ok(format!("sha256:{:x}", input.1.finalize()))
 }
 
-fn layer(layout: &Path, desc: &Value, diff_id: &Value, remaining: &mut u64) -> R<()> {
+// Return the number of bytes that the layer expands to.
+fn layer(layout: &Path, desc: &Value, diff_id: &Value, limit: u64) -> R<u64> {
+    let mut left = limit;
+    let remaining = &mut left;
     let file = blob(layout, desc)?;
     let (digest, diff) = match desc["mediaType"].as_str() {
         Some(RAW) => {
@@ -208,6 +211,40 @@ fn layer(layout: &Path, desc: &Value, diff_id: &Value, remaining: &mut u64) -> R
     };
     if desc["digest"] != digest || diff_id != &diff {
         return Err("OCI layer digest or DiffID mismatch".into());
+    }
+    Ok(limit - left)
+}
+
+// Check up to four layers at once. Each group shares what earlier groups left
+// of the limit, so an oversized image stops after at most one group.
+fn expand(layout: &Path, layers: &[Value], diffs: &[Value], limit: u64) -> R<()> {
+    const PARALLEL: usize = 4;
+    let mut remaining = limit;
+    for (descs, diffs) in layers.chunks(PARALLEL).zip(diffs.chunks(PARALLEL)) {
+        let used = std::thread::scope(|scope| {
+            let workers: Vec<_> = descs
+                .iter()
+                .zip(diffs)
+                .map(|(desc, diff)| {
+                    scope.spawn(move || {
+                        layer(layout, desc, diff, remaining).map_err(|error| error.to_string())
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| {
+                    worker
+                        .join()
+                        .unwrap_or_else(|_| Err("OCI layer check failed".into()))
+                })
+                .collect::<Result<Vec<u64>, String>>()
+        })?;
+        for bytes in used {
+            remaining = remaining
+                .checked_sub(bytes)
+                .ok_or("Truncated or oversized layer tar")?;
+        }
     }
     Ok(())
 }
@@ -299,14 +336,15 @@ pub fn verify(layout: &Path, platform: &str) -> R<Value> {
     if config["rootfs"]["type"] != "layers" || layers.len() != diffs.len() || layers.len() > 4096 {
         return Err("Invalid OCI root filesystem or layer count".into());
     }
-    let mut remaining = MAX_EXPANDED;
     let mut stored = MAX_ARCHIVE;
-    for (desc, diff) in layers.iter().zip(diffs) {
+    for desc in layers {
         stored = stored
             .checked_sub(desc["size"].as_u64().ok_or("Missing OCI layer size")?)
             .ok_or("Stored OCI layers exceed the limit")?;
-        layer(layout, desc, diff, &mut remaining)?;
-        unused.remove(desc["digest"].as_str().unwrap());
+    }
+    expand(layout, layers, diffs, MAX_EXPANDED)?;
+    for desc in layers {
+        unused.remove(desc["digest"].as_str().ok_or("Missing OCI layer digest")?);
     }
     if !unused.is_empty() {
         return Err("Unexpected unreferenced OCI blob".into());
@@ -408,6 +446,33 @@ mod tests {
         let index = json!({"schemaVersion":2,"manifests":[inner]});
         fs::write(dir.join("index.json"), serde_json::to_vec(&index)?)?;
         Ok(index)
+    }
+
+    #[test]
+    fn parallel_layers_share_one_limit_and_report_any_mismatch() -> R<()> {
+        let root = tempdir()?;
+        let dir = root.path();
+        fs::create_dir_all(dir.join("blobs/sha256"))?;
+        let (mut layers, mut diffs, mut total) = (Vec::new(), Vec::new(), 0);
+        for size in 1..=6u64 {
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_ustar();
+            header.set_size(size);
+            tar.append_data(&mut header, "file", io::repeat(b'x').take(size))?;
+            let raw = tar.into_inner()?;
+            total += raw.len() as u64;
+            layers.push(put(dir, RAW, &raw)?);
+            diffs.push(layers.last().unwrap()["digest"].clone());
+        }
+        expand(dir, &layers, &diffs, total)?;
+        assert!(expand(dir, &layers, &diffs, total - 1).is_err());
+        assert!(expand(dir, &layers[..4], &diffs[..4], total * 4 / 6 - 1).is_err());
+        for wrong in 0..6 {
+            let mut diffs = diffs.clone();
+            diffs[wrong] = json!("sha256:0");
+            assert!(expand(dir, &layers, &diffs, total).is_err());
+        }
+        Ok(())
     }
 
     #[test]

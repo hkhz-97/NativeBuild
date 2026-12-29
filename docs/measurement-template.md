@@ -2694,6 +2694,10 @@ python3 -B tests/check_stack_rehearsal.py -v
 
 The [responder tests](../tests/guest_dns.test.mjs) use in-memory packets and an ephemeral UDP port on IPv4 loopback. They check short and checkout-qualified names, zero TTL, updated and removed records, an unknown checkout, missing IPv6 records, invalid packets and a missing resolver address. The image tests syntax-check the generated programs with a mock builder. The [CLI simulator](../tests/check_stack_rehearsal.py) checks mount boundaries, discovery before migration, replacement and teardown. It injects a wrong database answer and verifies cleanup before any job runs. None of these checks boots a VM or measures guest startup.
 
+### Compare a small stack with Docker Compose
+
+Start Apple Container, its builder and Docker Desktop. Then run `python3 -B tests/measure_stack_compose.py --allow-live --pairs 6`. The driver builds three images, loads the same images into Docker, and alternates the order of both routes. It removes its services, containers and Docker image tags afterward. Use an even number of pairs. Add `--previous PATH` to alternate with an earlier NativeBuild release instead of Docker Compose.
+
 ### Rehearse a disposable Apple stack
 
 Use the [live driver](../tests/check_stack_live.py) only with approval to run Apple Container and its builder on a supported Mac. Build the release CLI first. Record the original runtime and builder states, guest inventory, image tags and digests, networks and listeners. Have the runtime and builder running before the check. The driver leaves those daemons under operator control. Builds can download dependencies and populate caches, including layers with a disposable synthetic login. Never use real credentials or publish these layouts.

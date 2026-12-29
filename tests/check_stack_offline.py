@@ -69,6 +69,9 @@ def synchronized_command():
             arrive(name)
         if sys.argv[1] == "ls" and (home / "hold-inventory").exists():
             arrive("inventory")
+        if sys.argv[1:3] == ["image", "load"] and (home / "hold-load").exists():
+            (home / f"loading-{os.getpid()}").touch()
+            arrive("load")
         # Read the latest state after the barrier and serialize the simulator's
         # JSON updates. The real controller and its scheduler are never mocked.
         fcntl.flock(lock, fcntl.LOCK_EX)

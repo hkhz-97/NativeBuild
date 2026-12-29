@@ -1006,6 +1006,69 @@ NativeBuild’s paired median change on edited rounds was -813.6 ms against npm 
 
 ## Development experiments
 
+### Faster image checks and imports
+
+**29 December 2026 · NB-42.** Release `0f6b32a81140` starts the [small stack](#a-small-stack-on-apple-container-and-docker-compose) sooner than release `103338ea5db5`. The releases alternated over 10 pairs on the same images.
+
+| Step, low / median / peak ms | Before | After | Paired median saved | After first |
+| --- | ---: | ---: | ---: | ---: |
+| Start | 8423 / 8924 / 15132 | 6214 / 6783 / 10677 | 2482 | 10 of 10 |
+| Start again, unchanged | 2110 / 2207 / 3602 | 1317 / 1424 / 6551 | 786 | 9 of 10 |
+| Replace the web service | 7047 / 8408 / 10527 | 5408 / 6463 / 12852 | 825 | 7 of 10 |
+| Stop | 3141 / 3981 / 6240 | 2319 / 2542 / 5536 | 867 | 8 of 10 |
+
+Command process trees used 0 / 87 / 205% CPU and 6.2 / 12.4 / 73.9 MiB RSS before, low, median and peak. They used 0 / 64 / 406% and 0.2 / 35.4 / 76.6 MiB after. Guest memory was not measured.
+
+Three changes account for this:
+
+- **A faster decoder.** `flate2` now uses `zlib-rs`. One check of a 123 MB image went from a median of 809 to 642 ms and was faster in 20 of 20 pairs.
+- **Layers in parallel.** Up to four layers of an image are checked at once. Together with the decoder, the same check took 482 ms, 40% less, in 20 of 20 pairs. CPU time fell from 807 to 643 ms.
+- **Imports in parallel.** Services that start together now load their images together. Loading two images with the Apple CLI took 2,277 to 2,867 ms one after the other and 1,349 to 1,708 ms at the same time, over four pairs.
+
+**Docker Compose was still faster in every step of six new pairs.** The Mac was busier than in the first comparison, and Docker Compose itself was slower too, so do not subtract the two tables.
+
+| Step, low / median / peak ms | NativeBuild | Of which review | Docker Compose |
+| --- | ---: | ---: | ---: |
+| Start | 5474 / 6620 / 8451 | 514 / 635 / 812 | 910 / 1028 / 1135 |
+| Start again, unchanged | 1264 / 1439 / 1959 | 542 / 602 / 677 | 76 / 102 / 123 |
+| Replace the web service | 5117 / 6492 / 6952 | 520 / 688 / 1251 | 511 / 558 / 630 |
+| Stop | 2290 / 2547 / 3195 | 516 / 617 / 654 | 432 / 482 / 507 |
+
+NativeBuild commands used 0 / 74 / 401% CPU and 7.8 / 19.2 / 76.5 MiB RSS. Docker Compose commands used 0 / 0 / 129% and 27.0 / 59.8 / 62.8 MiB. The Docker virtual machine used 0 / 190 / 839% and 854 / 2182 / 2514 MiB, including unrelated containers. Load averages were 6 to 12 and macOS reported memory pressure.
+
+### Mixed work with the adaptive scheduler
+
+**29 December 2026 · NB-33 and NB-45, not passed.** Release `103338ea5db5` ran the [paced workload](measurement-template.md#sustained-use-and-rollback) with the adaptive scheduler. It completed 94 of 121 rounds, about 47 minutes. In the next round, two jobs reached the 20 s queue limit with `memory_pressure`. That gate is intended and the limit was not raised. The report is therefore invalid as an hour of evidence.
+
+| Completed rounds, low / median / p95 / peak ms | Clean home | Upgraded home |
+| --- | ---: | ---: |
+| All 94 | 359.6 / 395.3 / 440.3 / 8547.6 | 361.0 / 392.9 / 442.0 / 2554.0 |
+
+The median of the last 30 rounds was 398.5 ms in the clean home, the same as in the first 30 warm rounds. In the upgraded home it was 397.1 against 392.9 ms. Process trees used 0 / 127 / 625% CPU and 0.0 / 75.7 / 250.7 MiB RSS in the clean home, and 0 / 169 / 530% and 0.0 / 88.9 / 251.9 MiB in the upgraded home. The Mac started with normal pressure and 10.8 GiB of swap in use. Other applications and seven Docker containers were running.
+
+### A small stack on Apple Container and Docker Compose
+
+**29 December 2026 · NB-42 and NB-45.** **Docker Compose was faster in every step of all six pairs.** The [comparison](../tests/measure_stack_compose.py) ran the same two verified ARM64 images on both sides: PostgreSQL 18 with a health endpoint, and a web server. Each step ended when the command had returned and both health endpoints answered, or no longer answered after a stop.
+
+| Step, low / median / peak ms | NativeBuild | Of which review | Docker Compose |
+| --- | ---: | ---: | ---: |
+| Start | 6627 / 7199 / 7610 | 822 / 830 / 838 | 654 / 787 / 943 |
+| Start again, unchanged | 1858 / 1881 / 1961 | 837 / 844 / 860 | 66 / 72 / 108 |
+| Replace the web service | 5892 / 6049 / 6491 | 826 / 845 / 913 | 369 / 412 / 469 |
+| Stop | 2798 / 2871 / 6003 | 829 / 839 / 865 | 335 / 355 / 363 |
+
+An unchanged start recreated nothing on either side. The first, uncounted pair started in 8,093 ms with NativeBuild and 938 ms with Docker Compose.
+
+| Usage, low / median / peak | CPU % of one core | RSS MiB |
+| --- | ---: | ---: |
+| NativeBuild commands | 0 / 86 / 205 | 0.7 / 12.2 / 72.7 |
+| Docker Compose commands | 0 / 1 / 129 | 26.9 / 59.4 / 61.6 |
+| Docker virtual machine | 0 / 182 / 785 | 1067 / 2215 / 2502 |
+
+The memory of the Apple Container guests and its helper processes was not measured, so these rows do not compare total memory. The Docker virtual machine also held seven unrelated containers and was already running. NativeBuild starts one virtual machine per service. It reviewed every step, and that review is included.
+
+Release `103338ea5db5`, Apple Container 1.7.1, Docker Engine 29.9.2, macOS 27.2.1, Apple M5 with 16 GiB. The order alternated. Both sides used a read-only root file system, two CPUs, 2 GiB of memory and no capabilities. Docker published ports on a bridge network and NativeBuild used a host-only network. Other applications were open, with about 9 to 11 GiB of swap in use. The 5% limit in NB-42 is not met.
+
 ### Compose settings compared with Docker Compose
 
 **29 December 2026.** `compose plan` resolved the same settings as Docker Compose 5.6.1 in **all 20 cases that it accepted**. It blocked the other 9 cases. The [check](../tests/check_compose_reference.py) covers the bundled example, file discovery, merges, profiles, service targets, dependencies, ports, volumes, networks and variables. It runs only `docker-compose config`, which needs no engine.

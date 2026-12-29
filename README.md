@@ -22,6 +22,8 @@ Times are medians. Docker starts a new container for each check and removes it a
 
 **Where Docker wins.** `docker exec` in a container that is already running took 55.5 ms for one check and 112.5 ms for four, which beats NativeBuild. Once the database connections were open, Docker also ran the SQL tests faster in three of four runs. NativeBuild saves the time spent creating, starting and removing containers. It doesn't make your code run faster.
 
+Docker Compose is also much faster at running a stack. [Starting PostgreSQL and a web server](docs/benchmarks.md#a-small-stack-on-apple-container-and-docker-compose) took 1.0 s with Docker Compose and 6.6 s with NativeBuild, which boots a virtual machine for each service.
+
 <details>
 <summary>Compared with npm, direct Node and other schedules</summary>
 

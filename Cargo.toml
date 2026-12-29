@@ -14,7 +14,7 @@ signal-hook = "0.3"
 nix = { version = "0.32", features = ["fs", "signal", "process"] }
 rusqlite = "0.37"
 tempfile = "3"
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 regex = "1"
 saphyr-parser = "0.4.1"
 

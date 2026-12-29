@@ -141,6 +141,32 @@ class ParallelChecks(unittest.TestCase):
         self.assertNotIn("start", self.sim.events())
         self.assert_drained()
 
+    def overlapping_imports(self, interrupt):
+        with self.controller(self.stack.args("up"), 2, "load") as proc:
+            self.wait_for(proc, lambda: len(list(self.sim.home.glob("loading-*"))) == 2)
+            self.assertNotIn("create", self.sim.events())
+            if interrupt:
+                proc.send_signal(signal.SIGINT)
+            (self.sim.home / "release-load").touch()
+            stdout, stderr = proc.communicate(timeout=40)
+        self.assertEqual(proc.returncode, 130 if interrupt else 0, stderr + stdout)
+        self.assertEqual(self.sim.events().count("network create"), 1)
+        return json.loads(stdout)
+
+    def test_sibling_images_load_together_on_one_network(self):
+        result = self.overlapping_imports(False)
+        self.assertCountEqual(result["created"], ("db", "web"))
+        self.assertEqual(len(self.network.resources()["guests"]), 2)
+        self.stack.apply(self.stack.args("down"))
+        self.assert_drained()
+
+    def test_interrupt_during_both_image_loads_removes_them(self):
+        result = self.overlapping_imports(True)
+        self.assertEqual(result["status"], "cancelled")
+        self.assertNotIn("rollback_errors", result)
+        self.assertNotIn("create", self.sim.events())
+        self.assert_drained()
+
     def test_interrupt_waits_for_both_started_guests_before_rollback(self):
         result = self.launch(self.stack.args("up"), 2, interrupt=True)
         self.assertCountEqual(result["removed"], ("web", "db"))

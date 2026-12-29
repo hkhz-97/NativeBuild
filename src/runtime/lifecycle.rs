@@ -863,7 +863,13 @@ fn boot(
             if signals.cancelled() {
                 return Ok(130);
             }
+            // The saved record and the network already exist, so a sibling can
+            // import its own image now. Guest creation takes the turn again.
+            let shared = preparation.take().is_some();
             session.control("image load", &["image", "load", "--input", "image.tar"], 90)?;
+            if shared {
+                preparation = Some(store.prepare_guest()?);
+            }
         }
         session.image()?;
         service.phase = Phase::Create;
