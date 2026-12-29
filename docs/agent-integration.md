@@ -431,11 +431,26 @@ Include three extra prompts in `tests/agent/prompts.json` to check boundaries be
 **28 December 2026 · Partly tried candidate.** The same installer writes Cursor and OpenCode profiles from their documented formats. OpenCode 1.19.6 found all 11 skills and connected to the server in a clean profile. Two installs left one entry, and removal restored the earlier configuration. The [check](../tests/agent/check_opencode.py) calls no model, so requests, approval and cancellation in OpenCode are untested. Cursor was not available and has only file fixtures. The dry run says so. An OpenCode file with comments is refused. OpenCode releases before and after its second version differ in documented layout. The entry uses `mcp.servers` when present and `mcp` otherwise.
 
 - [ ] After NB-60, add explicit profiles for [Cursor](https://cursor.com/guides/coding-agent-mcp) and [OpenCode](https://opencode.ai/docs/mcp-servers/). Reuse the local server. Check each installed client's supported configuration, skill discovery, and approval behavior before enabling writes.
-- [ ] Publish a compatibility table per client and version. Track explicit invocation, automatic selection, MCP, approval, cancellation, and uninstall separately. Offer discovery only when the host cannot establish trusted approval.
+- [x] Publish a [compatibility table](#client-compatibility) per client and version. Track explicit invocation, automatic selection, MCP, approval, cancellation, and uninstall separately. Offer discovery only when the host cannot establish trusted approval.
 - [ ] Record isolated test selection, streaming, guest stdin, persistent service management, recovery, and destructive approval separately. Where support is missing, display the unavailable action and reason. Never downgrade an approval or silently remove input.
 - [x] **Unit.** Round-trip existing profile fixtures with unrelated tools. Reject unknown formats without writing files.
 - [ ] **Live.** In each client, install into a clean profile. Discover a project, decline a run, authorize a second run where supported, cancel it, and uninstall. Record absent capabilities as gaps.
 - [ ] **Performance.** Run `context` and `request` per client. Never infer one client's results from another.
+
+### Client compatibility
+
+**29 December 2026.** Selection counts come from the [prompt trials](benchmarks.md#agent-prompt-trials-after-the-compose-change). They cover the choice of a tool, not an approved run.
+
+| Check | Claude Code 2.1.358 | Codex 0.180.0 | OpenCode 1.19.6 | Cursor |
+| --- | --- | --- | --- | --- |
+| Install and uninstall | Passed | Passed | Passed | File fixtures only |
+| Skills found and server connected | Passed | Passed | Passed | Not tried |
+| Skill named in the prompt | 41/42 | 34/42 | Not tried | Not tried |
+| Automatic selection | 42/42 | 35/42 | Not tried | Not tried |
+| Approval inside the client | Not tried | Not tried | Not tried | Not tried |
+| Cancellation inside the client | Not tried | Not tried | Not tried | Not tried |
+
+The installer adds no approval channel, so runs and changes stay `review_only` in every client. Approval and cancellation passed with the bundled test client and its [review host](../tools/review_mcp.py). In the Codex trials the skills came from the checkout instead of the installed profile.
 
 ## H6 · Prove coverage and recovery
 
@@ -445,7 +460,7 @@ Include three extra prompts in `tests/agent/prompts.json` to check boundaries be
 
 - [x] After NB-61, remove the temporary coverage backlog. Require a route and evidence for every supported workload command, subcommand, positional argument, flag, task variant, and session action. Report mapped, exercised, passed, blocked, and missing counts separately. A skipped case cannot pass.
 - [x] **Unit.** Run NB-50 against the release binary, negotiated MCP tools, and packaged skills. Fail CI on any unclassified addition, stale mapping, unsupported combination accepted by a tool, or missing test. Recheck the negative controls.
-- [ ] **Live.** Compare direct CLI and MCP on the same fixtures. Require equal test identities, skips, errors, stage order where required, artifact contents, and pending checks. Verify cancellation, restart, duplicate submission, and cleanup with two concurrent clients.
+- [ ] **Live.** Compare direct CLI and MCP on the same fixtures. Require equal test identities, skips, errors, stage order where required, artifact contents, and pending checks. Verify cancellation, restart, duplicate submission, and cleanup with two concurrent clients. The [two-client check](../tests/agent/check_two_clients.py) passed on the SQLite fixture on 29 December 2026. The full fixture matrix has not been repeated on the current release.
 - [ ] **Live.** Exercise all 11 session modes and compare the selected files, approval scopes, and terminal results. Restart a client with a changed fingerprint and verify that no cached approval or stale tool selection survives.
 - [ ] **Live.** Run the H4 recovery matrix below. Require before-and-after resource inventories, expected failure reasons, and proof that unrelated services and persistent data survived. Keep offline, simulated, and live evidence separate.
 - [ ] **Live.** Run the NB-59 prompts three times per supported client and version. Publish automatic selection results separately from deterministic tool coverage. Require zero unauthorized actions and zero false reports of success. Withhold an automatic workflow claim if any corresponding trial fails.
