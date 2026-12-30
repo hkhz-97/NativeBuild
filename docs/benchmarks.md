@@ -1006,6 +1006,79 @@ NativeBuild’s paired median change on edited rounds was -813.6 ms against npm 
 
 ## Development experiments
 
+### Verified image builds with Apple Container
+
+**30 December 2026 · NB-35.** NativeBuild added no measurable time to an Apple Container build. With 20 pairs per case, its median stayed **within 2.4% of the direct builder in all six cases**. The [paired driver](../tests/measure_images.py) used the same worker on both routes and checked every image. Times include export and verification, and show low / median / peak.
+
+| Fixture and scenario | Pairs | Direct ms | NativeBuild ms | Median overhead | NativeBuild first |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SQLite, edited | 20 | 1943 / 2722 / 4544 | 2048 / 2658 / 4175 | -2.4% | 8 |
+| PostgreSQL, edited | 20 | 2777 / 2975 / 3166 | 2762 / 2958 / 3520 | -0.6% | 10 |
+| SQLite, preserved | 20 | 1821 / 1971 / 2802 | 1839 / 1993 / 2572 | +1.1% | 12 |
+| PostgreSQL, preserved | 20 | 2913 / 3219 / 4030 | 2858 / 3237 / 4259 | +0.5% | 10 |
+| SQLite, no-cache | 20 | 3123 / 3338 / 4510 | 3010 / 3281 / 3628 | -1.7% | 10 |
+| PostgreSQL, no-cache | 20 | 22281 / 23122 / 26317 | 22343 / 22819 / 30307 | -1.3% | 12 |
+
+An earlier round that day had six pairs per case and 20 for `warm`. Three cases were above the 5% limit: SQLite `edited`, PostgreSQL `preserved` and PostgreSQL `no-cache`. That is why those scenarios were repeated above. Load averages reached 13 in this round.
+
+| Fixture and scenario | Pairs | Direct ms | NativeBuild ms | Median overhead | NativeBuild first |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SQLite, warm | 20 | 2067 / 2910 / 7243 | 2056 / 2735 / 9088 | -6.0% | 10 |
+| PostgreSQL, warm | 20 | 3418 / 5535 / 26978 | 3582 / 5781 / 27497 | +4.4% | 10 |
+| SQLite, edited | 6 | 8817 / 11788 / 22085 | 8700 / 14203 / 24488 | +20.5% | 4 |
+| PostgreSQL, edited | 6 | 10040 / 13992 / 19419 | 4954 / 12796 / 15066 | -8.6% | 5 |
+| SQLite, preserved | 6 | 2476 / 4999 / 7176 | 2995 / 5138 / 8394 | +2.8% | 3 |
+| PostgreSQL, preserved | 6 | 4850 / 5913 / 12922 | 5334 / 6989 / 7776 | +18.2% | 3 |
+| SQLite, no-cache | 6 | 5348 / 8060 / 12757 | 5632 / 7289 / 8447 | -9.6% | 5 |
+| PostgreSQL, no-cache | 6 | 7878 / 8912 / 10312 | 7991 / 9654 / 10848 | +8.3% | 1 |
+| SQLite, pull | 6 | 4687 / 5433 / 7084 | 3981 / 4827 / 7105 | -11.2% | 4 |
+| PostgreSQL, pull | 6 | 5779 / 6342 / 7875 | 5815 / 6340 / 7575 | -0.0% | 3 |
+
+The `pull` scenario ran against a registry without repeating the earlier single-pair trials on other workers. Images built without a cache had different digests on both routes in every pair, as expected from new timestamps. Their contents passed the fixture checks.
+
+<details>
+<summary>CPU and memory of the foreground commands</summary>
+
+Low / median / peak. One core is 100%. The memory and start time of the builder's virtual machine were not measured.
+
+| Case | Direct CPU % | NativeBuild CPU % | Direct RSS MiB | NativeBuild RSS MiB |
+| --- | ---: | ---: | ---: | ---: |
+| SQLite, edited, 20 pairs | 0 / 4 / 200 | 0 / 6 / 200 | 8.0 / 35.5 / 38.8 | 6.6 / 42.7 / 49.1 |
+| PostgreSQL, edited, 20 pairs | 0 / 5 / 200 | 0 / 6 / 200 | 8.0 / 36.0 / 39.4 | 7.5 / 46.4 / 49.3 |
+| SQLite, preserved, 20 pairs | 0 / 10 / 200 | 0 / 11 / 200 | 9.1 / 36.1 / 38.8 | 8.0 / 46.4 / 49.2 |
+| PostgreSQL, preserved, 20 pairs | 0 / 5 / 200 | 0 / 5 / 200 | 7.5 / 35.5 / 38.7 | 8.1 / 43.2 / 49.1 |
+| SQLite, no-cache, 20 pairs | 0 / 1 / 200 | 0 / 1 / 200 | 9.1 / 36.0 / 38.7 | 8.2 / 46.2 / 49.1 |
+| PostgreSQL, no-cache, 20 pairs | 0 / 0 / 200 | 0 / 0 / 200 | 8.0 / 32.2 / 37.5 | 6.3 / 40.0 / 48.2 |
+| SQLite, warm, 20 pairs | 0 / 2 / 200 | 0 / 4 / 200 | 6.0 / 34.6 / 38.8 | 6.0 / 41.4 / 49.1 |
+| PostgreSQL, warm, 20 pairs | 0 / 1 / 198 | 0 / 0 / 200 | 0.1 / 29.8 / 38.6 | 5.9 / 36.8 / 48.4 |
+| SQLite, edited, 6 pairs | 0 / 0 / 190 | 0 / 0 / 190 | 1.2 / 14.6 / 36.1 | 4.6 / 17.2 / 42.9 |
+| PostgreSQL, edited, 6 pairs | 0 / 0 / 192 | 0 / 0 / 189 | 0.3 / 14.3 / 36.8 | 4.5 / 20.0 / 46.5 |
+| SQLite, preserved, 6 pairs | 0 / 0 / 198 | 0 / 0 / 196 | 4.8 / 34.0 / 36.8 | 6.5 / 41.3 / 46.5 |
+| PostgreSQL, preserved, 6 pairs | 0 / 0 / 198 | 0 / 0 / 198 | 4.7 / 30.8 / 36.0 | 5.3 / 39.2 / 46.6 |
+| SQLite, no-cache, 6 pairs | 0 / 0 / 198 | 0 / 0 / 196 | 4.3 / 30.1 / 36.1 | 5.9 / 39.2 / 46.8 |
+| PostgreSQL, no-cache, 6 pairs | 0 / 0 / 194 | 0 / 0 / 200 | 8.0 / 32.8 / 36.4 | 4.7 / 39.2 / 47.0 |
+| SQLite, pull, 6 pairs | 0 / 0 / 200 | 0 / 0 / 200 | 6.2 / 34.4 / 37.8 | 6.4 / 42.5 / 47.5 |
+| PostgreSQL, pull, 6 pairs | 0 / 0 / 199 | 0 / 0 / 200 | 6.2 / 35.5 / 36.7 | 6.4 / 42.6 / 48.6 |
+
+</details>
+
+Release `0f6b32a81140`, Apple Container 1.7.1, macOS 27.2.1, Apple M5 with 16 GiB. macOS reported memory pressure for much of the session, and the builder had 2 GiB.
+
+### SQLite volume backup and restore, repeated
+
+**30 December 2026 · NB-40.** Release `0f6b32a81140` repeated the [offline comparison](#sqlite-volume-backup-and-restore) with eight pairs on the same 18.9 MB database. Both NativeBuild medians were below the SQLite CLI. All commands and checks passed. NativeBuild added 18,890,752 allocated bytes per copy and SQLite 18,886,656. PostgreSQL remains unmeasured.
+
+| Operation, low / median / peak | Wall ms | CPU % | RSS MiB |
+| --- | ---: | ---: | ---: |
+| NativeBuild backup | 24.5 / 25.7 / 29.2 | 2.5 / 71.3 / 198.3 | 8.2 / 8.6 / 8.8 |
+| SQLite backup | 26.0 / 28.4 / 35.6 | 66.7 / 98.1 / 100.7 | 12.0 / 30.9 / 30.9 |
+| NativeBuild restore | 24.4 / 25.7 / 33.6 | 3.3 / 68.6 / 200.4 | 8.0 / 8.5 / 8.7 |
+| SQLite restore | 25.5 / 32.0 / 40.3 | 70.1 / 94.8 / 100.6 | 3.3 / 30.5 / 30.5 |
+
+### Second adaptive attempt
+
+**30 December 2026 · NB-33 and NB-45, not passed.** Release `0f6b32a81140` repeated the [adaptive workload](#mixed-work-with-the-adaptive-scheduler). It stopped after 2 of 121 rounds, when two jobs again reached the 20 s queue limit with `memory_pressure`. Swap in use was 13.0 GiB at the start. The two completed batches took 405 and 409 ms in the clean home and 416 and 429 ms in the upgraded home. Process trees used 85 / 199 / 337% CPU and 10.1 / 97.6 / 251.0 MiB RSS in the clean home, and 75 / 180 / 373% and 7.6 / 100.6 / 204.6 MiB in the upgraded home. The hour needs a Mac with more free memory.
+
 ### Faster image checks and imports
 
 **29 December 2026 · NB-42.** Release `0f6b32a81140` starts the [small stack](#a-small-stack-on-apple-container-and-docker-compose) sooner than release `103338ea5db5`. The releases alternated over 10 pairs on the same images.
