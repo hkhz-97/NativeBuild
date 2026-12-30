@@ -1006,6 +1006,19 @@ NativeBuild’s paired median change on edited rounds was -813.6 ms against npm 
 
 ## Development experiments
 
+### Guest DNS on a host-only network
+
+**30 December 2026 · NB-39.** Guests on a NativeBuild checkout network cannot look up each other's names on this Mac. This is a functional check, not a timing.
+
+We started a web server and a peer from BusyBox 1.37.0 with Apple Container 1.7.1. The network name, aliases, search domain and options followed the pattern that NativeBuild requests.
+
+| Network | DNS answer from the gateway | HTTP by service name |
+| --- | --- | --- |
+| Host-only, as NativeBuild uses | Connection refused | Failed |
+| Default NAT, as a control | `NXDOMAIN` for the alias | Failed |
+
+In a separate run on two host-only networks, a peer reached the server on its own network by address and could not reach the server on the other network. The Mac reached the server too. No local DNS domain was configured in Apple Container, because that needs administrator access and changes the resolver of the Mac. We did not test whether it would help on a NAT network. The 100 paired lookups cannot run until names resolve. All test guests and networks were removed.
+
 ### Twenty paired container runs
 
 **30 December 2026 · NB-36.** NativeBuild met the 10% p95 target on both fixtures. The median run took 2.4 to 4.5% longer than the same steps with Apple Container directly.
