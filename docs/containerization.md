@@ -69,7 +69,7 @@ Optionally select one `--worker apple|buildkit|docker`. The report records wheth
 - [x] **Live** — [Both builders exported both fixtures](benchmarks.md#docker-free-image-exports) warm, after edits, with base resolution requested and without build cache. Independently inspect the [OCI layout](https://github.com/opencontainers/image-spec/blob/main/image-layout.md), launch settings, selected file bytes and permissions, assets and architecture. All eight uncached pairs differed in manifest digest.
 - [x] **Cancel** — Signal the client after the dependency installation step appears on each builder and fixture. Require the cancellation diagnostic, no staging residue, no published image and no temporary Apple tag.
 - [ ] **Cold** — Repeat on clean workers. Separate VM startup, readiness and guest resources from the foreground client. Investigate the uncached configuration and manifest differences.
-- [ ] **Measure** — Extend the [paired comparison](../tests/measure_images.py) to at least 20 warm pairs and five pairs per other scenario. Repeat the two single-pair SQLite pull results above 5% overhead with balanced order. The [Apple worker](benchmarks.md#verified-image-builds-with-apple-container) meets these sample sizes and the 5% limit. The other workers remain. Keep recording cache misses and transfers.
+- [ ] **Measure** — Extend the [paired comparison](../tests/measure_images.py) to at least 20 warm pairs and five pairs per other scenario. Repeat the two single-pair SQLite pull results above 5% overhead with balanced order. The [Apple worker](benchmarks.md#verified-image-builds-with-apple-container) meets these sample sizes and the 5% limit. [BuildKit](benchmarks.md#verified-image-builds-with-docker-and-buildkit) meets the limit. Docker does not, and its `preserved` scenario has no direct timing. Keep recording cache misses and transfers.
 
 ## D5 · Run and schedule containers
 
@@ -114,7 +114,7 @@ Optionally select one `--worker apple|buildkit|docker`. The report records wheth
 - [x] **Local SQLite timing**. [Compare detached backup and restore](benchmarks.md#sqlite-volume-backup-and-restore) with the SQLite CLI. Both medians were within 3% after optimizing large-file copies and verification.
 - [x] Confirm UID 1000 can write to the managed directory and cannot change a writable host fixture through the read-only mount. Check a fresh start and restart on Apple Container. The [live MCP check](../tests/agent/check_live.py) covers this with SQLite.
 - [x] **Live** — [Checked with two services](benchmarks.md#live-containers-volumes-and-stacks-over-mcp). Write SQLite and PostgreSQL records, restart the stack, and compare rows, schema, and migration history. Restore a backup into fresh volumes and run the same assertions. A failed migration must leave the original data recoverable.
-- [ ] **Measure** — Compare import and restore time on a fixed dataset with direct database tools. Investigate median overhead above 10%. Record disk growth and require zero lost records or leaked test volumes.
+- [ ] **Measure** — Compare import and restore time on a fixed dataset with direct database tools. Investigate median overhead above 10%. Record disk growth and require zero lost records or leaked test volumes. [PostgreSQL backup and restore](benchmarks.md#postgresql-volume-backup-and-restore) are faster than a plain file copy. `pg_basebackup`, `pg_dump` and imports remain unmeasured.
 
 ## D7 · Run existing Compose projects
 

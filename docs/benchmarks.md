@@ -1006,6 +1006,106 @@ NativeBuild’s paired median change on edited rounds was -813.6 ms against npm 
 
 ## Development experiments
 
+### PostgreSQL volume backup and restore
+
+**30 December 2026 · NB-40.** Backing up a stopped PostgreSQL 18.7 cluster now takes a median **192 ms instead of 4,003 ms**, and restoring it 205 ms instead of 3,700 ms. The cluster has 983 files and 81.2 MB. NativeBuild finished ahead of a plain `cp -pR` in 19 of 20 pairs for both operations. It also checks the copy, which `cp` does not.
+
+The earlier release `bbbd4d6834be` emptied the whole drive cache after every file. The new release hands each file to the drive and empties the cache once, before the copy becomes visible. A finished backup is as durable as before. A single-file SQLite volume did not show the cost.
+
+| Operation, low / median / peak | Wall ms | CPU % | RSS MiB |
+| --- | ---: | ---: | ---: |
+| Before, NativeBuild backup | 3245.2 / 4002.6 / 4228.6 | 0.0 / 4.6 / 200.1 | 0.6 / 8.5 / 9.2 |
+| Before, `cp` backup | 206.6 / 216.9 / 377.8 | 2.9 / 97.7 / 104.2 | 1.8 / 2.4 / 2.9 |
+| Before, NativeBuild restore | 2990.9 / 3700.4 / 4300.3 | 0.0 / 4.9 / 202.5 | 0.5 / 8.5 / 9.1 |
+| Before, `cp` restore | 351.1 / 370.8 / 512.6 | 0.0 / 65.4 / 81.9 | 1.1 / 2.4 / 3.2 |
+| After, NativeBuild backup | 181.9 / 191.5 / 368.7 | 0.0 / 90.7 / 201.8 | 6.9 / 8.6 / 9.2 |
+| After, `cp` backup | 208.6 / 224.7 / 331.2 | 9.7 / 98.1 / 124.1 | 1.1 / 2.4 / 2.7 |
+| After, NativeBuild restore | 188.8 / 204.9 / 387.7 | 0.0 / 91.3 / 200.4 | 1.6 / 8.5 / 9.2 |
+| After, `cp` restore | 350.4 / 368.1 / 430.6 | 1.0 / 67.5 / 83.5 | 1.0 / 2.4 / 3.2 |
+
+The [driver](../tests/measure_volume_postgres.py) ran 20 alternating pairs per release after one uncounted pair. The two releases ran one after the other, not in alternating pairs. PostgreSQL opened every restored copy and returned the same 4,096 rows, schema and migration history. A NativeBuild copy allocated 81,244,160 bytes and `cp` 81,240,064. Every trial volume was temporary and removed. `pg_basebackup` and `pg_dump` were not available on this Mac, so they were not compared.
+
+### Verified image builds with Docker and BuildKit
+
+**30 December 2026 · NB-35.** With BuildKit, NativeBuild was at most 5% slower than the direct builder in every case. The warm and no-cache cases needed a repeat with 40 and 20 pairs to settle that. **With Docker it was slower by a paired median of about 0.1 to 0.2 s per build**, which is 4 to 12% on these small images. That is above the 5% limit in six of the seven repeated cases. A separate platform query accounts for about 35 ms. The rest was not isolated. NativeBuild also gives Docker a new source identity for each build, so that it cannot reuse old files.
+
+**Plain Docker Buildx put an outdated file in the image.** The `preserved` scenario changes a file but keeps its size and modification time. In all three attempts, `docker buildx build` 0.38.1 finished successfully with the earlier contents of `app.js`. Two attempts recorded the cause, and one of those identified the direct route. The NativeBuild builds that ran before that point had the right contents. The scenario therefore has no Docker timing.
+
+The Docker `no-cache` repeat stopped in its PostgreSQL half, when one NativeBuild build reached the 300 s limit of the driver. Load averages on the Mac were above 280 around that time, from an unknown cause. The first round completed that case.
+
+| Case, low / median / peak ms | Direct | NativeBuild | Median overhead | NativeBuild first |
+| --- | ---: | ---: | ---: | ---: |
+| First, Docker, SQLite, warm | 1426 / 1763 / 2804 | 1570 / 1920 / 2756 | +8.9% | 9 of 20 |
+| First, Docker, PostgreSQL, warm | 2020 / 2544 / 3207 | 2258 / 2477 / 3539 | -2.6% | 11 of 20 |
+| First, Docker, SQLite, edited | 1347 / 1608 / 1916 | 1388 / 1637 / 1899 | +1.8% | 3 of 6 |
+| First, Docker, PostgreSQL, edited | 2128 / 2277 / 2555 | 2210 / 2451 / 2994 | +7.6% | 3 of 6 |
+| First, Docker, SQLite, no-cache | 2959 / 3506 / 4952 | 3435 / 3998 / 4498 | +14.1% | 2 of 6 |
+| First, Docker, PostgreSQL, no-cache | 23469 / 24336 / 24774 | 23043 / 23945 / 26260 | -1.6% | 3 of 6 |
+| First, Docker, SQLite, pull | 1438 / 1640 / 2066 | 1628 / 1693 / 2159 | +3.2% | 2 of 6 |
+| First, Docker, PostgreSQL, pull | 2186 / 2305 / 2781 | 2398 / 2726 / 3691 | +18.3% | 1 of 6 |
+| First, BuildKit, SQLite, warm | 591 / 660 / 1243 | 584 / 621 / 1307 | -6.0% | 15 of 20 |
+| First, BuildKit, PostgreSQL, warm | 905 / 972 / 1353 | 903 / 1068 / 1215 | +9.9% | 7 of 20 |
+| First, BuildKit, SQLite, edited | 624 / 659 / 771 | 603 / 665 / 706 | +0.8% | 3 of 6 |
+| First, BuildKit, PostgreSQL, edited | 1013 / 1030 / 1105 | 940 / 1010 / 1127 | -2.0% | 4 of 6 |
+| First, BuildKit, SQLite, preserved | 583 / 634 / 732 | 593 / 627 / 662 | -1.1% | 3 of 6 |
+| First, BuildKit, PostgreSQL, preserved | 937 / 992 / 1402 | 965 / 1011 / 1044 | +1.9% | 3 of 6 |
+| First, BuildKit, SQLite, no-cache | 1623 / 1901 / 2147 | 1724 / 1988 / 2404 | +4.6% | 4 of 6 |
+| First, BuildKit, PostgreSQL, no-cache | 20079 / 20528 / 27032 | 21114 / 21932 / 23008 | +6.8% | 1 of 6 |
+| First, BuildKit, SQLite, pull | 585 / 617 / 724 | 593 / 624 / 704 | +1.1% | 4 of 6 |
+| First, BuildKit, PostgreSQL, pull | 918 / 982 / 1071 | 899 / 962 / 1398 | -2.1% | 4 of 6 |
+| Repeat, Docker, SQLite, warm | 1276 / 1434 / 1973 | 1404 / 1544 / 1971 | +7.7% | 9 of 40 |
+| Repeat, Docker, PostgreSQL, warm | 1892 / 2077 / 3284 | 1964 / 2156 / 2863 | +3.8% | 9 of 40 |
+| Repeat, Docker, SQLite, edited | 1244 / 1381 / 1880 | 1415 / 1511 / 2233 | +9.4% | 4 of 20 |
+| Repeat, Docker, PostgreSQL, edited | 1942 / 2126 / 2596 | 2032 / 2286 / 2821 | +7.6% | 4 of 20 |
+| Repeat, Docker, SQLite, no-cache | 2913 / 3437 / 5009 | 2967 / 3641 / 5338 | +5.9% | 8 of 20 |
+| Repeat, Docker, SQLite, pull | 1241 / 1321 / 2793 | 1320 / 1443 / 2263 | +9.2% | 5 of 20 |
+| Repeat, Docker, PostgreSQL, pull | 2002 / 2184 / 3081 | 2096 / 2436 / 3238 | +11.6% | 4 of 20 |
+| Repeat, BuildKit, SQLite, warm | 1096 / 3711 / 54911 | 1074 / 3477 / 88956 | -6.3% | 17 of 40 |
+| Repeat, BuildKit, PostgreSQL, warm | 1624 / 1778 / 2382 | 1611 / 1748 / 3349 | -1.7% | 22 of 40 |
+| Repeat, BuildKit, SQLite, no-cache | 2008 / 2250 / 2991 | 1995 / 2181 / 2818 | -3.1% | 11 of 20 |
+| Repeat, BuildKit, PostgreSQL, no-cache | 7900 / 8797 / 11605 | 7916 / 8615 / 10537 | -2.1% | 10 of 20 |
+
+<details>
+<summary>CPU and memory of the foreground commands</summary>
+
+Low / median / peak. One core is 100%. The builders' virtual machines were not measured.
+
+| Case | Direct CPU % | NativeBuild CPU % | Direct RSS MiB | NativeBuild RSS MiB |
+| --- | ---: | ---: | ---: | ---: |
+| First, Docker, SQLite, warm | 0 / 43 / 200 | 0 / 46 / 200 | 6.4 / 74.5 / 89.3 | 7.3 / 80.1 / 117.0 |
+| First, Docker, PostgreSQL, warm | 9 / 50 / 200 | 1 / 54 / 200 | 7.7 / 74.6 / 88.6 | 8.2 / 79.2 / 117.6 |
+| First, Docker, SQLite, edited | 18 / 57 / 200 | 3 / 63 / 200 | 8.0 / 81.4 / 86.9 | 8.2 / 83.3 / 116.7 |
+| First, Docker, PostgreSQL, edited | 1 / 57 / 199 | 2 / 59 / 200 | 7.9 / 76.2 / 86.3 | 8.2 / 77.2 / 116.1 |
+| First, Docker, SQLite, no-cache | 0 / 1 / 200 | 0 / 42 / 200 | 9.1 / 64.8 / 77.1 | 8.2 / 73.1 / 116.2 |
+| First, Docker, PostgreSQL, no-cache | 0 / 0 / 199 | 0 / 49 / 200 | 7.6 / 49.1 / 76.2 | 6.2 / 64.0 / 116.8 |
+| First, Docker, SQLite, pull | 0 / 52 / 199 | 2 / 57 / 200 | 4.8 / 73.7 / 87.8 | 8.1 / 85.7 / 117.3 |
+| First, Docker, PostgreSQL, pull | 13 / 56 / 199 | 0 / 49 / 200 | 7.7 / 76.8 / 87.1 | 8.2 / 78.5 / 116.8 |
+| First, BuildKit, SQLite, warm | 17 / 131 / 200 | 11 / 116 / 200 | 7.4 / 9.3 / 53.4 | 8.3 / 11.1 / 61.0 |
+| First, BuildKit, PostgreSQL, warm | 52 / 110 / 200 | 44 / 106 / 200 | 7.6 / 9.2 / 51.4 | 8.2 / 11.3 / 59.2 |
+| First, BuildKit, SQLite, edited | 16 / 138 / 200 | 40 / 130 / 200 | 9.1 / 9.3 / 47.5 | 9.4 / 11.1 / 53.6 |
+| First, BuildKit, PostgreSQL, edited | 16 / 100 / 199 | 23 / 110 / 199 | 8.0 / 9.3 / 47.4 | 8.2 / 11.3 / 59.5 |
+| First, BuildKit, SQLite, preserved | 59 / 134 / 200 | 57 / 132 / 200 | 9.1 / 9.2 / 44.9 | 10.6 / 11.2 / 54.6 |
+| First, BuildKit, PostgreSQL, preserved | 12 / 110 / 199 | 22 / 120 / 200 | 7.1 / 9.3 / 52.0 | 9.4 / 11.5 / 57.6 |
+| First, BuildKit, SQLite, no-cache | 0 / 0 / 200 | 0 / 0 / 200 | 8.0 / 29.1 / 47.3 | 8.1 / 38.7 / 54.5 |
+| First, BuildKit, PostgreSQL, no-cache | 0 / 0 / 200 | 0 / 0 / 199 | 7.6 / 21.8 / 51.9 | 6.1 / 29.2 / 55.5 |
+| First, BuildKit, SQLite, pull | 91 / 136 / 200 | 40 / 123 / 199 | 9.1 / 9.3 / 46.8 | 9.3 / 11.2 / 57.0 |
+| First, BuildKit, PostgreSQL, pull | 58 / 107 / 200 | 3 / 107 / 200 | 6.7 / 9.3 / 70.9 | 8.2 / 11.2 / 60.9 |
+| Repeat, Docker, SQLite, warm | 6 / 60 / 200 | 0 / 60 / 200 | 7.3 / 81.0 / 88.1 | 8.2 / 85.6 / 116.7 |
+| Repeat, Docker, PostgreSQL, warm | 8 / 60 / 200 | 2 / 61 / 200 | 7.6 / 77.7 / 90.3 | 8.2 / 85.1 / 117.0 |
+| Repeat, Docker, SQLite, edited | 9 / 63 / 200 | 0 / 63 / 200 | 7.3 / 82.0 / 87.8 | 7.8 / 87.6 / 116.0 |
+| Repeat, Docker, PostgreSQL, edited | 0 / 62 / 199 | 1 / 62 / 200 | 7.9 / 80.1 / 89.9 | 8.2 / 84.2 / 116.8 |
+| Repeat, Docker, SQLite, no-cache | 0 / 10 / 199 | 0 / 45 / 200 | 7.6 / 64.7 / 78.3 | 7.3 / 70.1 / 118.2 |
+| Repeat, Docker, SQLite, pull | 21 / 62 / 200 | 0 / 62 / 200 | 7.3 / 82.0 / 88.3 | 8.2 / 90.1 / 115.8 |
+| Repeat, Docker, PostgreSQL, pull | 4 / 56 / 200 | 1 / 55 / 200 | 7.6 / 74.1 / 87.7 | 7.2 / 81.0 / 116.8 |
+| Repeat, BuildKit, SQLite, warm | 0 / 2 / 200 | 0 / 1 / 200 | 0.1 / 30.2 / 49.3 | 0.0 / 35.6 / 59.2 |
+| Repeat, BuildKit, PostgreSQL, warm | 9 / 106 / 200 | 0 / 101 / 200 | 7.4 / 9.3 / 49.2 | 7.7 / 11.4 / 62.1 |
+| Repeat, BuildKit, SQLite, no-cache | 0 / 25 / 200 | 0 / 42 / 200 | 6.1 / 28.1 / 46.8 | 7.5 / 38.9 / 56.5 |
+| Repeat, BuildKit, PostgreSQL, no-cache | 0 / 0 / 200 | 0 / 0 / 200 | 6.4 / 23.4 / 51.2 | 7.2 / 31.0 / 60.6 |
+
+</details>
+
+Docker Engine 29.9.2, BuildKit 0.35.2 in Apple Container 1.7.1, macOS 27.2.1, Apple M5 with 16 GiB. macOS reported memory pressure, and unrelated containers were running.
+
 ### Repeated starts and stops without image checks
 
 **30 December 2026 · NB-42.** Release `bbbd4d6834be` repeats an unchanged `up` of the [small stack](#a-small-stack-on-apple-container-and-docker-compose) in **228 ms instead of 1,356 ms**. It was faster than release `0f6b32a81140` in 10 of 10 alternating pairs. `down` no longer checks image layouts, because it never reads them. `up` skips the check for a service that is already saved under the same approval. A new or changed image is still checked before the first change, and again in the private copy that is imported.

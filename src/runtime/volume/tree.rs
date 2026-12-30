@@ -117,6 +117,17 @@ fn create(parent: &File, name: &CStr, directory: bool) -> R<File> {
     }
 }
 
+// Hand one entry to the drive. On macOS `sync_all` also empties the whole drive
+// cache, which costs milliseconds per file. `snapshot` does that once at the end.
+fn hand_over(file: &File) -> R<()> {
+    #[cfg(target_os = "macos")]
+    if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+        return Ok(());
+    }
+    // Other systems need the full call. On macOS it retries or reports the failure.
+    Ok(file.sync_all()?)
+}
+
 struct Walk {
     remaining: usize,
     proof: Sha256,
@@ -184,7 +195,7 @@ impl Walk {
                     libc::fclonefileat(file.as_raw_fd(), target.as_raw_fd(), name.as_ptr(), 0)
                 };
                 if result == 0 {
-                    open(target, &name, libc::O_RDONLY)?.sync_all()?;
+                    hand_over(&open(target, &name, libc::O_RDONLY)?)?;
                     path.pop();
                     continue;
                 }
@@ -209,7 +220,7 @@ impl Walk {
             }
             if let Some(dest) = out {
                 dest.set_permissions(Permissions::from_mode(meta.mode() & 0o7777))?;
-                dest.sync_all()?;
+                hand_over(&dest)?;
             }
             path.pop();
         }
@@ -247,6 +258,8 @@ pub(super) fn snapshot(source: &Path, destination: Option<&Path>) -> R<String> {
     let mut first = Walk::new(dest.is_none());
     first.run(source, dest.as_ref())?;
     if let (Some(dir), Some(path)) = (dest, destination) {
+        // Every entry reached the drive above. This also empties its cache, so the
+        // whole copy is durable before the caller publishes it.
         dir.sync_all()?;
         let current = root(path)?.metadata()?;
         let held = dir.metadata()?;

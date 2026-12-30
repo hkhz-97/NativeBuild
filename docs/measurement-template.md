@@ -2619,6 +2619,8 @@ For [live qualification](containerization.md#nb-39--isolate-networks-and-resolve
 
 Run the [storage checks](../tests/check_volume_offline.py) with the release CLI. Run the separate [SQLite comparison](../tests/measure_volume.py) on an idle Mac with the system SQLite CLI. Both commands use private temporary directories and disposable data. Neither needs a running container service.
 
+To compare backup and restore of a stopped PostgreSQL cluster with `cp`, run the [PostgreSQL comparison](../tests/measure_volume_postgres.py) with `--postgres-bin PATH`. Point it to a directory that contains `initdb` and `postgres`.
+
 ```sh
 cargo test --locked --offline --bin nativebuild runtime::volume
 cargo build --release --locked --offline

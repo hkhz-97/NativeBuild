@@ -91,6 +91,8 @@ In a [two-CPU trial with 12 TypeScript edits](docs/benchmarks.md#production-buil
 
 It adds what several agents on one Mac need. They share a [queue](#try-the-static-scheduler) that caps heavy jobs and lets independent work start while another project waits. Repeated checks can keep [Vitest](#keep-vitest-warm-between-edits) and [TypeScript](#keep-typescript-warm-during-preflight) loaded between edits.
 
+It also catches a case that Docker misses. If a file changes but keeps its size and modification time, plain `docker buildx build` [put the old file in the image](docs/benchmarks.md#verified-image-builds-with-docker-and-buildkit) in our tests. NativeBuild built the new one.
+
 **What it doesn't replace yet.** NativeBuild runs on Apple silicon only and starts ARM64 images only. The Compose support covers a [subset of the format](#preview-a-compose-stack-offline). It has not been tested on a clean Mac with Docker removed. See [the remaining work](docs/containerization.md).
 
 **Use trusted projects only.** A temporary copy keeps ordinary build output out of your checkout. Executed scripts and tests still have your user permissions and network access. The CLI has no sandbox. Review the [build context and worker](#build-a-linux-image) before approving an image build.
