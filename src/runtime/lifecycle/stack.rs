@@ -90,9 +90,22 @@ pub(crate) struct Plan {
 
 // Verify each distinct layout/digest pair once in this review, even when
 // multiple services use the same image. Staging still verifies private copies.
-pub(crate) fn invalid_images(plans: &BTreeMap<String, Plan>, workers: usize) -> Vec<&str> {
+// A service saved under the same approval already imported its image. If that
+// import was interrupted, staging verifies the layout before the next attempt.
+pub(crate) fn invalid_images<'a>(
+    project: &Path,
+    plans: &'a BTreeMap<String, Plan>,
+    workers: usize,
+) -> Vec<&'a str> {
     let mut groups = BTreeMap::new();
     for (name, plan) in plans {
+        if saved(project, name)
+            .ok()
+            .flatten()
+            .is_some_and(|service| plan.review["approval"] == service.approval)
+        {
+            continue;
+        }
         groups
             .entry((&plan.layout, &plan.manifest))
             .or_insert_with(Vec::new)

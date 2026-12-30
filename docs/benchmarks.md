@@ -1006,6 +1006,38 @@ NativeBuild’s paired median change on edited rounds was -813.6 ms against npm 
 
 ## Development experiments
 
+### Repeated starts and stops without image checks
+
+**30 December 2026 · NB-42.** Release `bbbd4d6834be` repeats an unchanged `up` of the [small stack](#a-small-stack-on-apple-container-and-docker-compose) in **228 ms instead of 1,356 ms**. It was faster than release `0f6b32a81140` in 10 of 10 alternating pairs. `down` no longer checks image layouts, because it never reads them. `up` skips the check for a service that is already saved under the same approval. A new or changed image is still checked before the first change, and again in the private copy that is imported.
+
+| Step, low / median / peak ms | Before | After | Paired median saved | After first |
+| --- | ---: | ---: | ---: | ---: |
+| Start | 5300 / 6151 / 6564 | 4915 / 5746 / 6632 | 312 | 6 of 10 |
+| Start again, unchanged | 1232 / 1356 / 2034 | 190 / 228 / 287 | 1128 | 10 of 10 |
+| Replace the web service | 5119 / 5521 / 6973 | 4887 / 5790 / 8578 | 310 | 6 of 10 |
+| Stop | 2293 / 2766 / 5439 | 1236 / 2950 / 4535 | 903 | 7 of 10 |
+
+The change does not affect a first start or a replacement, so read those two rows as noise. For `down`, the paired saving and the medians point in opposite directions, because the time that a guest needs to stop varied by seconds.
+
+**Docker Compose was still faster in every step of six new pairs.**
+
+| Step, low / median / peak ms | NativeBuild | Of which review | Docker Compose |
+| --- | ---: | ---: | ---: |
+| Start | 5869 / 6505 / 7750 | 526 / 565 / 1239 | 751 / 1015 / 1939 |
+| Start again, unchanged | 197 / 226 / 532 | 10 / 14 / 47 | 69 / 87 / 119 |
+| Replace the web service | 5095 / 5444 / 5684 | 499 / 528 / 741 | 419 / 523 / 724 |
+| Stop | 1231 / 1245 / 4455 | 7 / 12 / 21 | 340 / 397 / 515 |
+
+| Usage, low / median / peak | CPU % of one core | RSS MiB |
+| --- | ---: | ---: |
+| NativeBuild before | 0 / 61 / 402 | 5.5 / 37.4 / 76.5 |
+| NativeBuild after | 0 / 20 / 402 | 0.2 / 39.1 / 76.9 |
+| NativeBuild, against Docker Compose | 0 / 45 / 404 | 8.0 / 39.2 / 76.0 |
+| Docker Compose commands | 0 / 0 / 134 | 13.1 / 57.6 / 62.3 |
+| Docker virtual machine | 0 / 191 / 855 | 892 / 1641 / 2212 |
+
+Memory of the Apple guests was not measured. The Docker virtual machine also held unrelated containers. The Mac and versions are the same as in the first comparison, and macOS reported memory pressure.
+
 ### Verified image builds with Apple Container
 
 **30 December 2026 · NB-35.** NativeBuild added no measurable time to an Apple Container build. With 20 pairs per case, its median stayed **within 2.4% of the direct builder in all six cases**. The [paired driver](../tests/measure_images.py) used the same worker on both routes and checked every image. Times include export and verification, and show low / median / peak.

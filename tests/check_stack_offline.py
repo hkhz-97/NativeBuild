@@ -220,6 +220,21 @@ class StackChecks(unittest.TestCase):
         self.assertEqual((error["service"],error["code"]),("web","invalid_local_image"))
         self.assertFalse(self.sim.calls.exists())
 
+    def test_damaged_layout_blocks_only_new_imports(self):
+        up, down = self.args("up"), self.args("down")
+        self.apply(up)
+        before = self.network.resources()
+        for blob in (Path(self.layout) / "blobs/sha256").iterdir():
+            blob.write_bytes(b"damaged")
+        self.assertCountEqual(self.apply(up)["reused"], ["db", "web"])
+        self.assertEqual(self.network.resources(), before)
+        self.assertCountEqual(self.apply(down)["removed"], ["db", "web"])
+        self.assertEqual(self.network.resources(), self.network.empty)
+        loads = self.sim.events().count("image load")
+        blockers = self.review(up, blocked=True)["blockers"]
+        self.assertEqual({b["code"] for b in blockers}, {"invalid_local_image"})
+        self.assertEqual(self.sim.events().count("image load"), loads)
+
     def mount_records(self, service):
         insert = "        guests[guest] = dict(id=guest"
         script = self.sim.cli.read_text()

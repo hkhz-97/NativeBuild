@@ -323,8 +323,11 @@ impl Stack {
                 }
             }
         }
-        if model.issues.is_empty() {
-            for name in crate::runtime::stack::invalid_images(&plans, self.workers.into()) {
+        // Removal never reads an image layout, so a damaged one cannot block it.
+        if !down && model.issues.is_empty() {
+            let project = &self.selection.project;
+            for name in crate::runtime::stack::invalid_images(project, &plans, self.workers.into())
+            {
                 model
                     .issues
                     .insert(model.services[name].problem("image", "invalid_local_image"));
