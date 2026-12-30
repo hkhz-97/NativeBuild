@@ -1006,6 +1006,24 @@ NativeBuild’s paired median change on edited rounds was -813.6 ms against npm 
 
 ## Development experiments
 
+### Twenty paired container runs
+
+**30 December 2026 · NB-36.** NativeBuild met the 10% p95 target on both fixtures. The median run took 2.4 to 4.5% longer than the same steps with Apple Container directly.
+
+| Fixture | Direct low / median / p95 / peak ms | NativeBuild low / median / p95 / peak ms | Median change | p95 change | NativeBuild first |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SQLite | 3,086 / 3,195 / 3,547 / 3,849 | 3,180 / 3,337 / 3,609 / 3,618 | +4.5% | +1.8% | 4 of 20 |
+| PostgreSQL | 4,918 / 5,165 / 5,613 / 6,081 | 4,959 / 5,287 / 6,126 / 6,541 | +2.4% | +9.1% | 6 of 20 |
+
+| Foreground commands, low / median / peak | CPU % | RSS MiB |
+| --- | ---: | ---: |
+| SQLite, Direct | 0.0 / 0.5 / 200.4 | 9.0 / 31.1 / 31.8 |
+| SQLite, NativeBuild | 0.0 / 8.8 / 200.3 | 7.9 / 38.5 / 42.0 |
+| PostgreSQL, Direct | 0.0 / 0.4 / 200.3 | 9.0 / 28.6 / 31.8 |
+| PostgreSQL, NativeBuild | 0.0 / 1.2 / 200.1 | 6.9 / 37.4 / 42.2 |
+
+The [driver](../tests/measure_container_run.py) alternated the order in 20 pairs per fixture. Time runs until the guest reports success. Both sides checked the image, loaded it and started a new virtual machine. The CPU and memory medians are medians of the per-run medians. Samples were taken every 100 ms, with 0 missed and 117 commands that ended before a sample. Guest resources, a cold Apple service and a host without Docker were not measured. Apple M5, 16 GiB, macOS 27.2.1, Apple Container 1.7.1, release from `e8d1d6b`. macOS reported memory pressure.
+
 ### PostgreSQL volume backup and restore
 
 **30 December 2026 · NB-40.** Backing up a stopped PostgreSQL 18.7 cluster now takes a median **192 ms instead of 4,003 ms**, and restoring it 205 ms instead of 3,700 ms. The cluster has 983 files and 81.2 MB. NativeBuild finished ahead of a plain `cp -pR` in 19 of 20 pairs for both operations. It also checks the copy, which `cp` does not.
@@ -1027,7 +1045,7 @@ The [driver](../tests/measure_volume_postgres.py) ran 20 alternating pairs per r
 
 ### Verified image builds with Docker and BuildKit
 
-**30 December 2026 · NB-35.** With BuildKit, NativeBuild was at most 5% slower than the direct builder in every case. The warm and no-cache cases needed a repeat with 40 and 20 pairs to settle that. **With Docker it was slower by a paired median of about 0.1 to 0.2 s per build**, which is 4 to 12% on these small images. That is above the 5% limit in six of the seven repeated cases. A separate platform query accounts for about 35 ms. The rest was not isolated. NativeBuild also gives Docker a new source identity for each build, so that it cannot reuse old files.
+**30 December 2026 · NB-35.** With BuildKit, NativeBuild was at most 5% slower than the direct builder in every case. The warm and no-cache cases needed a repeat with 40 and 20 pairs to settle that. **With Docker it was slower by a paired median of about 0.1 to 0.2 s per build**, which is 4 to 12% on these small images. That is above the 5% limit in six of the seven repeated cases. A separate platform query accounts for about 30 ms. A new Docker configuration per build is not a cause. In 20 rotated rounds without NativeBuild, a fresh configuration with a fixed node ID took a paired median of 14 ms less than a shared one, and a random node ID took 50 ms more. The rest is spread over preparation and the final image check. NativeBuild also gives Docker a new source identity for each build, so that it cannot reuse old files.
 
 **Plain Docker Buildx put an outdated file in the image.** The `preserved` scenario changes a file but keeps its size and modification time. In all three attempts, `docker buildx build` 0.38.1 finished successfully with the earlier contents of `app.js`. Two attempts recorded the cause, and one of those identified the direct route. The NativeBuild builds that ran before that point had the right contents. The scenario therefore has no Docker timing.
 

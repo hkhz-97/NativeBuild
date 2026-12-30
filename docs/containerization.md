@@ -78,7 +78,7 @@ Optionally select one `--worker apple|buildkit|docker`. The report records wheth
 - [x] Add [one-shot Apple execution](../README.md#run-a-verified-image-on-apple-silicon) with offline review, import, create, inspect, attached start, wait, cancellation and ownership checks before removal. Preserve `nativebuild run PROJECT TASK`.
 - [x] **Unit** — Reject stale CLI approval, an incompatible target, a changed image and unsupported isolation. The [offline replay](../tests/check_runtime_offline.py) also exercises cancellation and foreign resources.
 - [x] **Live** — The [fixture checks](../tests/check_container_run.py) booted both verified images without invoking Docker. Both guests proved non-root execution, read-only root, writable temporary storage and loopback-only networking. All six damaged variants failed as expected.
-- [ ] **Measure** — Extend the [initial paired measurements](benchmarks.md#verified-container-runs) to at least 20 warm pairs. Investigate p95 overhead above 10%. Separate cold VM startup and guest resource usage. Confirm behavior on a clean host with Docker absent.
+- [ ] **Measure** — Extend the [initial paired measurements](benchmarks.md#verified-container-runs) to at least 20 warm pairs. Investigate p95 overhead above 10%. The [20 pairs](benchmarks.md#twenty-paired-container-runs) stay below that. Separate cold VM startup and guest resource usage. Confirm behavior on a clean host with Docker absent.
 
 ### NB-37 · Manage long-lived services
 
