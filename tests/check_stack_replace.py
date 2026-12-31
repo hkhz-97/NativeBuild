@@ -140,7 +140,7 @@ class ReplaceChecks(unittest.TestCase):
     def test_replaces_only_the_leaf_and_reuses_the_result_on_normal_up(self):
         self.stack.apply(self.old)
         before = self.running()
-        inventory = self.network.resources()
+        inventory = self.network.settled()
         claims = self.claims()
         self.select(True)
         plan = self.stack.review(self.replace)
@@ -161,7 +161,7 @@ class ReplaceChecks(unittest.TestCase):
         self.assertEqual(after["db"], before["db"])
         self.assertNotEqual(after["web"]["instance_id"], before["web"]["instance_id"])
         self.assertEqual(after["web"]["manifest_digest"], self.next_digest)
-        updated = self.network.resources()
+        updated = self.network.settled()
         self.assertEqual(updated["networks"], inventory["networks"])
         db = before["db"]["instance_id"]
         self.assertEqual(updated["guests"][db], inventory["guests"][db])
@@ -170,7 +170,7 @@ class ReplaceChecks(unittest.TestCase):
         old_guest = inventory["guests"][before["web"]["instance_id"]]
         self.assertNotIn(old_guest["configuration"]["image"]["reference"], updated["images"])
         self.assertCountEqual(self.stack.apply(self.next)["reused"], ["db", "web"])
-        self.assertEqual(updated, self.network.resources())
+        self.assertEqual(updated, self.network.settled())
         self.teardown_stack(self.next)
 
     def test_failed_candidate_restores_the_original_guest_and_its_port_claim(self):

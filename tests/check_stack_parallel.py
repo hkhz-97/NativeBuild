@@ -213,7 +213,7 @@ class ParallelChecks(unittest.TestCase):
     def test_failed_sibling_stops_dispatch_and_rolls_back_only_new_guests(self):
         peer = self.network.plan("peer")
         self.sim.command(*peer.start)
-        before = self.network.resources()
+        before = self.network.settled()
         claims = self.queue()["services"]
         self.stack.services["zulu"] = self.stack.services["web"].copy()
         self.stack.write()
@@ -224,7 +224,7 @@ class ParallelChecks(unittest.TestCase):
         self.assertNotIn("rollback_errors", result)
         self.assertEqual(result["removed"], ["web", "db"])
         self.assertFalse((self.sim.home / "entered-zulu").exists())
-        self.assertEqual(self.network.resources(), before)
+        self.assertEqual(self.network.settled(), before)
         queue = self.queue()
         self.assertEqual(queue["requests"], [])
         self.assertEqual(queue["services"], claims)

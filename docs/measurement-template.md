@@ -2704,7 +2704,7 @@ Start Apple Container, its builder and Docker Desktop. Then run `python3 -B test
 
 Use the [live driver](../tests/check_stack_live.py) only with approval to run Apple Container and its builder on a supported Mac. Build the release CLI first. Record the original runtime and builder states, guest inventory, image tags and digests, networks and listeners. Have the runtime and builder running before the check. The driver leaves those daemons under operator control. Builds can download dependencies and populate caches, including layers with a disposable synthetic login. Never use real credentials or publish these layouts.
 
-For future [NB-39 qualification](containerization.md#nb-39--isolate-networks-and-resolve-service-names), use the default mode to check guest system DNS. The [current phase](roadmap.md#delivery-plan) defers networking. Local builds and test suites can skip this rehearsal.
+For future [NB-39 qualification](containerization.md#nb-39--isolate-networks-and-resolve-service-names), use the default mode to check service names. Run `python3 -B tests/check_names_live.py --allow-live` to check two checkouts that share a service name. The [current phase](roadmap.md#delivery-plan) defers networking. Local builds and test suites can skip this rehearsal.
 
 ```sh
 python3 -B tests/check_stack_live.py --allow-apple-stack

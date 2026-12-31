@@ -408,13 +408,20 @@ pub(super) fn complete_job(service: &mut Service, store: &Store, session: &Sessi
         &service.name,
         service.stack.as_ref().unwrap().receipt(&service.approval)?,
     )?;
+    let known = names::Known::collect(store, service, session)?;
     let mut command = session.command(&["start", "--attach", &service.instance])?;
     command
         .stdin(store.control_lease()?)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let deadline = Instant::now() + Duration::from_secs(300);
+    // A failed lookup must not stop a job that already runs. Try again until the
+    // names arrive or the job exits.
+    let named = std::cell::Cell::new(false);
     let status = task::supervise(&mut command, session.signals, || {
+        if !named.get() && known.send(session).is_ok() {
+            named.set(names::publish(store, service, session).unwrap_or(false));
+        }
         Ok(session.signals.cancelled() || Instant::now() >= deadline)
     })?;
     if !status.is_some_and(|s| s.success()) {

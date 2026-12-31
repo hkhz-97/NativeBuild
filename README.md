@@ -22,7 +22,7 @@ Times are medians. Docker starts a new container for each check and removes it a
 
 **Where Docker wins.** `docker exec` in a container that is already running took 55.5 ms for one check and 112.5 ms for four, which beats NativeBuild. Once the database connections were open, Docker also ran the SQL tests faster in three of four runs. NativeBuild saves the time spent creating, starting and removing containers. It doesn't make your code run faster.
 
-Docker Compose is also much faster at running a stack. [Starting PostgreSQL and a web server](docs/benchmarks.md#a-small-stack-on-apple-container-and-docker-compose) took 1.0 s with Docker Compose and 6.6 s with NativeBuild, which boots a virtual machine for each service. Docker Compose also lets services find each other by name. NativeBuild guests [need an address](#start-and-stop-a-local-stack) for now.
+Docker Compose is also much faster at running a stack. [Starting PostgreSQL and a web server](docs/benchmarks.md#a-small-stack-on-apple-container-and-docker-compose) took 1.0 s with Docker Compose and 6.6 s with NativeBuild, which boots a virtual machine for each service.
 
 <details>
 <summary>Compared with npm, direct Node and other schedules</summary>
@@ -85,7 +85,7 @@ In a [two-CPU trial with 12 TypeScript edits](docs/benchmarks.md#production-buil
 | `docker run` for a test | [An approved task](#try-it) in a private copy on macOS |
 | `docker build` | [A verified ARM64 image](#build-a-linux-image) built by Apple Container, BuildKit or Docker |
 | `docker run` for a Linux image | [One Apple Container VM per container](#run-a-verified-image-on-apple-silicon) |
-| `docker compose up` | [A reviewed local stack](#start-and-stop-a-local-stack) with health checks, a private network and [one-service replacement](#replace-one-stack-service). [Service names do not resolve](#start-and-stop-a-local-stack) inside guests yet |
+| `docker compose up` | [A reviewed local stack](#start-and-stop-a-local-stack) with health checks, a private network and [one-service replacement](#replace-one-stack-service). Services [find each other by name](#start-and-stop-a-local-stack) |
 | Named volumes | [Volumes with verified backup and restore](#keep-service-data-across-restarts) |
 | `docker push` and `docker pull` | [Approved registry transfers](#transfer-an-image) |
 
@@ -1071,7 +1071,9 @@ The JSON shows environment keys and sources, command forms and image tag or dige
 
 **Experimental.** `up` and `down` use a narrower subset than `compose plan`. Start with two trusted Linux ARM64 OCI layouts that satisfy the [Apple runtime requirements](#run-a-verified-image-on-apple-silicon). Both images must run a service with their default command. The [example](fixtures/compose/local.yaml) expects Node in the API guest and HTTP 200 on its loopback `/health` endpoint. It uses the host-only checkout network. Neither service publishes a host port.
 
-The [live Apple rehearsal](docs/benchmarks.md#disposable-apple-stack) passed with verified guest addresses. **Service names do not resolve inside guests.** An application that connects to `db` by name works with Docker Compose and fails here. The gateway of the host-only network [refuses DNS queries](docs/benchmarks.md#guest-dns-on-a-host-only-network). Connections by address work. Use `container resolve` for the current address. The [test driver](docs/measurement-template.md#rehearse-a-disposable-apple-stack) keeps those checks separate. An [offline experiment](docs/measurement-template.md#test-application-dns-offline) also exercises explicit DNS queries from Node. Ordinary stacks still use the guest's system resolver.
+The [live Apple rehearsal](docs/benchmarks.md#disposable-apple-stack) passed with service names and with verified guest addresses. **Services find each other by name.** Apple's host-only network [answers no DNS queries](docs/benchmarks.md#guest-dns-on-a-host-only-network), so NativeBuild copies an `/etc/hosts` file with the verified addresses into every running guest after each start.
+
+Apple only copies into a running guest. The names of services that already run arrive [tens of milliseconds after the program starts](docs/benchmarks.md#service-names-in-guests). A program that looks up a name faster than that, once, can fail. Retry the first connection. Programs that query a DNS server directly and ignore `/etc/hosts` do not see the names. The [test driver](docs/measurement-template.md#rehearse-a-disposable-apple-stack) keeps those checks separate. An [offline experiment](docs/measurement-template.md#test-application-dns-offline) also exercises explicit DNS queries from Node. Ordinary stacks use the hosts file.
 
 Set `api_layout` and `web_layout` to the layout directories. Export `NB_API_DIGEST` and `NB_WEB_DIGEST` with their verified manifest digests including `sha256:`. The following shell commands only review the requested operation.
 
@@ -1316,7 +1318,7 @@ Use `--no-wait`, `--queue-timeout` or `--priority` on start and restart. Stop re
 
 #### Connect services in one checkout
 
-**Experimental.** Services start without a network by default. On macOS 26 or later, `--network project` requests a shared host-only network for this checkout. Guests can reach the Mac and other guests on that network. Treat this as a change in access. Use trusted images only. [One live stack](docs/benchmarks.md#disposable-apple-stack) verified loopback forwarding and address lookup. Guests [cannot look up service names](docs/benchmarks.md#guest-dns-on-a-host-only-network). The [two-checkout isolation and discovery checks](docs/measurement-template.md#verify-checkout-networking) remain open.
+**Experimental.** Services start without a network by default. On macOS 26 or later, `--network project` requests a shared host-only network for this checkout. Guests can reach the Mac and other guests on that network. Treat this as a change in access. Use trusted images only. [One live stack](docs/benchmarks.md#disposable-apple-stack) verified loopback forwarding and address lookup. Running services [look up each other's names and aliases](docs/benchmarks.md#service-names-in-guests). Two checkouts that both ran `db` stayed separate.
 
 Enable the [scheduler](#try-the-static-scheduler) before publishing a port. Use a fresh service name and a guest that accepts TCP connections on its network interface. A guest that listens only on its own loopback address cannot receive forwarded connections.
 

@@ -78,6 +78,7 @@ pub(super) struct Store {
     // share it, so they also need to serialize registry updates locally.
     registry: Mutex<()>,
     preparation: Mutex<()>,
+    naming: Mutex<()>,
 }
 
 fn trusted(meta: &fs::Metadata, forbidden: u32) -> bool {
@@ -192,6 +193,7 @@ impl Store {
             lock,
             registry: Mutex::new(()),
             preparation: Mutex::new(()),
+            naming: Mutex::new(()),
         })
     }
 
@@ -207,6 +209,12 @@ impl Store {
         self.preparation
             .lock()
             .map_err(|_| "Guest preparation interrupted".into())
+    }
+
+    pub(super) fn name_guests(&self) -> R<std::sync::MutexGuard<'_, ()>> {
+        self.naming
+            .lock()
+            .map_err(|_| "Service naming interrupted".into())
     }
 
     // Keep an entire stack reconciliation exclusive without holding the

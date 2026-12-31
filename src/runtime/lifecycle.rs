@@ -2,6 +2,7 @@
 //! The private checkout registry identifies candidates. Only live inspection
 //! can establish ownership, isolation and readiness.
 mod attachment;
+mod names;
 pub(crate) mod stack;
 use super::{
     admitted,
@@ -506,7 +507,10 @@ impl Service {
             if self.stack.is_some() && session.signals.cancelled() {
                 return Err("Stack start cancelled".into());
             }
+            let known = names::Known::collect(store, self, session)?;
             session.control("service start", &["start", &self.instance], 60)?;
+            known.send(session)?;
+            names::publish(store, self, session)?;
         }
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {

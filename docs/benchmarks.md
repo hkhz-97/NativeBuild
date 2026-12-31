@@ -1006,9 +1006,37 @@ NativeBuild’s paired median change on edited rounds was -813.6 ms against npm 
 
 ## Development experiments
 
+### Service names in guests
+
+**31 December 2026 · NB-39.** Services in one checkout now find each other by name. The [disposable stack](../tests/check_stack_live.py) with PostgreSQL, a migration, an API and a web server passed five times in a row on names alone, including a replacement. The first version failed in all three runs. It verified every peer before it copied the names, about 250 ms after the program started, and the migration had already given up. Now NativeBuild prepares the known names before the start and copies them first.
+
+The [name check](../tests/check_names_live.py) ran twice with two checkouts that both have a `db`. In each run:
+
+- 100 lookups and 100 HTTP requests reached the right guest. The median lookup took 0.05 ms and the median request 0.4 ms.
+- Neither guest of the other checkout could be reached by address.
+- `db` got another address at a restart. Its peer reached the new one by name.
+
+Apple refuses to copy into a stopped guest, so a gap remains after each start. In eight direct starts, a guest saw the file about 25 polling rounds of at least 1 ms after its program began, with one extra inspection before the copy. NativeBuild's own gap was not timed.
+
+**Names cost no measurable time.** Ten alternating pairs against an earlier release without names:
+
+| Step, low / median / peak ms | Without names | With names | Paired median saved | With names first |
+| --- | ---: | ---: | ---: | ---: |
+| Start | 7,529 / 8,266 / 9,857 | 7,733 / 8,100 / 10,548 | 18 | 5 of 10 |
+| Start again, unchanged | 247 / 262 / 329 | 242 / 258 / 399 | -5 | 4 of 10 |
+| Replace the web service | 7,843 / 8,932 / 11,313 | 8,081 / 8,162 / 13,282 | 75 | 5 of 10 |
+| Stop | 1,736 / 1,764 / 4,778 | 1,699 / 1,736 / 4,904 | 26 | 7 of 10 |
+
+| Commands, low / median / peak | CPU % of one core | RSS MiB |
+| --- | ---: | ---: |
+| Without names | 0 / 66 / 404 | 5.6 / 39.8 / 77.0 |
+| With names | 0 / 75 / 407 | 8.6 / 39.5 / 77.1 |
+
+The spread is several seconds, so a cost of a few hundred milliseconds would not show. Guest memory was not measured. Apple M5 with 16 GiB, macOS 27.2.1, Apple Container 1.7.1. macOS reported memory pressure.
+
 ### Guest DNS on a host-only network
 
-**30 December 2026 · NB-39.** Guests on a NativeBuild checkout network cannot look up each other's names on this Mac. This is a functional check, not a timing.
+**30 December 2026 · NB-39.** Guests on a NativeBuild checkout network could not look up each other's names on this Mac. [A hosts file now supplies them](#service-names-in-guests). This is a functional check, not a timing.
 
 We started a web server and a peer from BusyBox 1.37.0 with Apple Container 1.7.1. The network name, aliases, search domain and options followed the pattern that NativeBuild requests.
 

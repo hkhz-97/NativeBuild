@@ -10,7 +10,7 @@ Read nativebuild_compose with action `plan` first. Name `services` to preview pa
 - **Tear down.** Submit `down`. It keeps named volumes and clears the records of selected jobs, so a later start can run them again.
 - **Interrupted replacement.** Read `container ps`, then submit `recover` with the service. Do this before any other change. Recovery, teardown and volume deletion are three separate decisions.
 
-Service names such as `db` do not resolve inside a guest. If the application connects to another service by name, say so before starting the stack.
+Services find each other by name, such as `db`. Names arrive just after a program starts, so its first connection may need a retry.
 
 A failed start removes only what it created. It cannot undo a job's changes to data. After `job_outcome_requires_review`, check that data first. Never clear the record just to retry.
 

@@ -148,6 +148,16 @@ def fake_container():
         guests[name]["status"] = dict(state="running", startedDate=now, networks=[link])
         save()
         print(name)
+    elif op == "copy":
+        # Apple copies into running guests only. A stop discards the file.
+        guest, path = name.split(":")
+        source = Path(args[1])
+        assert path == "/etc/hosts" and source.stat().st_mode & 0o777 == 0o644
+        assert source.read_text().startswith("127.0.0.1 localhost\n")
+        if mode == "copy-fails" or guests[guest]["status"]["state"] != "running":
+            sys.exit(1)
+        guests[guest]["status"]["hosts"] = source.read_text()
+        save()
     elif op == "stop":
         assert guests[name]["status"]["state"] == "running"
         guests[name]["status"] = dict(state="stopped")
@@ -187,6 +197,13 @@ class NetworkChecks(unittest.TestCase):
 
     def resources(self):
         return json.loads(self.inventory.read_text())
+
+    def settled(self):
+        """Resources without the hosts files, which change in running peers at every start."""
+        state = self.resources()
+        for guest in state["guests"].values():
+            guest["status"].pop("hosts", None)
+        return state
 
     def plan(self, name, *options, project=None):
         project = project or self.sim.project
@@ -259,6 +276,44 @@ class NetworkChecks(unittest.TestCase):
         self.remove(web)
         self.assertEqual(self.resources(), self.empty)
         self.assertEqual(self.sim.events().count("network delete"), 1)
+
+    def hosts(self):
+        """Names that each running guest can look up, without instance and qualified names."""
+        result = {}
+        for item in json.loads(self.command("ps", self.sim.project)):
+            guest = self.resources()["guests"][item["instance_id"]]
+            if text := guest["status"].get("hosts"):
+                rows = [line.split() for line in text.splitlines()]
+                self.assertEqual(rows[0], ["127.0.0.1", "localhost"])
+                result[item["name"]] = {name: row[0] for row in rows[1:] for name in row[1:]
+                                        if "." not in name and not name.startswith("nb-")}
+        return result
+
+    def test_running_guests_learn_every_current_name(self):
+        db = self.plan("db", "--alias", "store")
+        web = self.plan("web")
+        self.command(*db.start)
+        self.assertEqual(self.hosts(), {"db": {"db": "192.168.65.2", "store": "192.168.65.2"}})
+        self.command(*web.start)
+        names = {"db": "192.168.65.2", "store": "192.168.65.2", "web": "192.168.65.3"}
+        self.assertEqual(self.hosts(), {"db": names, "web": names})
+        # A new start leaves out a stopped peer and reaches guests that already run.
+        self.command("stop", *db.target)
+        self.command("restart", *web.target, *web.approve)
+        self.assertEqual(self.hosts(), {"web": {"web": "192.168.65.3"}})
+        self.command("start", *db.target, *db.approve)
+        self.assertEqual(self.hosts(), {"db": names, "web": names})
+        self.remove(web)
+        self.remove(db)
+        self.assertEqual(self.resources(), self.empty)
+
+    def test_start_fails_when_the_guest_cannot_receive_names(self):
+        web = self.plan("web")
+        self.sim.mode.write_text("copy-fails")
+        self.command(*web.start, code=1)
+        self.sim.mode.write_text("normal")
+        self.remove(web)
+        self.assertEqual(self.resources(), self.empty)
 
     def test_networking_requires_an_explicit_service_plan(self):
         image = ["plan", self.sim.image, "--runtime", "apple"]
