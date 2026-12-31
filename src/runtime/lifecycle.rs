@@ -30,6 +30,10 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+/// A first PostgreSQL start creates its database before it can answer. A program
+/// that exits ends the wait at once.
+const READY_WAIT: Duration = Duration::from_secs(30);
+
 #[derive(Serialize, Deserialize, Copy, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum State {
@@ -512,7 +516,7 @@ impl Service {
             known.send(session)?;
             names::publish(store, self, session)?;
         }
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + READY_WAIT;
         loop {
             let (state, _) = self.observe(session)?;
             if state != State::Unhealthy

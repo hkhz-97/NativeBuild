@@ -135,7 +135,10 @@ else:
         assert args[1:6] == ["--uid", "1000", "--gid", "1000", name] and running.exists()
         if args[6:8] == ["node", "-e"]:
             assert "8080" in " ".join(args[8:])
-            sys.exit(int(mode == "unhealthy"))
+            if mode == "crash":
+                running.unlink()
+            slow = mode == "slow" and time.time() - running.stat().st_mtime < 10
+            sys.exit(int(slow or mode in ("unhealthy", "crash")))
         assert args[6:] == ["probe", "approved"]
         if mode == "delayed-exec":
             pause("connecting")
@@ -173,7 +176,7 @@ class ServiceChecks(unittest.TestCase):
 
     def command(self, *args, code=0):
         result = subprocess.run([CLI, "container", *args], env=self.env, text=True,
-                                capture_output=True, timeout=20)
+                                capture_output=True, timeout=60)
         self.assertEqual(result.returncode, code, result.stderr)
         return result.stdout
 
@@ -351,6 +354,19 @@ class ServiceChecks(unittest.TestCase):
         self.status("unhealthy")
         self.mode.write_text("normal")
         self.status("healthy")
+
+    def test_start_waits_for_a_slow_service(self):
+        self.prepare("--health-port", "8080")
+        self.mode.write_text("slow")
+        self.command(*self.start)
+        self.status("healthy")
+
+    def test_start_reports_a_crash_without_waiting(self):
+        self.prepare("--health-port", "8080")
+        self.mode.write_text("crash")
+        self.command(*self.start, code=1)
+        self.assertEqual(self.events().count("exec"), 1)
+        self.status("stopped")
 
     def test_logs_redact_values_without_retaining_them(self):
         self.prepare()

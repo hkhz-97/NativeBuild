@@ -1274,7 +1274,7 @@ The one-shot runner uses the existing heavy image reservation. See the [fixture 
 
 Use a trusted Linux ARM64 layout whose default command stays running. The bundled smoke commands exit after their checks. The [service rehearsal](docs/measurement-template.md#verify-apple-service-recovery) replaces one of them in a disposable copy. The same Apple runtime and guest isolation requirements apply. The VM keeps running after the CLI exits. The scheduler records a reservation until NativeBuild confirms shutdown.
 
-For a Node service that returns HTTP 200 on `127.0.0.1:8080/health` inside the guest, review the plan for this checkout, name, image and probe. Omit `--health-port` from both commands to check only that the process is running. No host port is exposed.
+For a Node service that returns HTTP 200 on `127.0.0.1:8080/health` inside the guest, review the plan for this checkout, name, image and probe. NativeBuild waits up to 30 seconds for that answer and stops waiting when the program exits. Omit `--health-port` from both commands to check only that the process is running. No host port is exposed.
 
 ```sh
 "$nb" container plan "$image" --runtime apple --project "$project" --service web --health-port 8080

@@ -1006,6 +1006,16 @@ NativeBuild’s paired median change on edited rounds was -813.6 ms against npm 
 
 ## Development experiments
 
+### Live checks with the Docker CLI blocked
+
+**31 December 2026 · NB-45, partial.** Six checks passed on Apple Container with no call to `docker`, `docker-compose` or `docker-buildx`: image builds and one-shot runs, independent services, PostgreSQL volumes with backup and restore, the PostgreSQL stack, service names in two checkouts, and native Vitest. A recording stub replaced the three commands on the path, and `DOCKER_HOST` pointed to a socket that does not exist.
+
+**This is not the clean-machine rehearsal.** Docker Desktop was still installed. The stub does not see a program that opens the Docker socket by its full path. Base images and packages were already cached. The Mac was not restarted, and upgrade and rollback were not part of this run.
+
+**The first round failed one of the six checks.** A PostgreSQL service did not become healthy within the limit of 8 seconds while the load average was about 30. The same check then passed three times with that release and three times with an earlier one, so the failure did not come back on a calmer Mac. The exact cause of that one failure is not proven. The limit was too short in any case: in the simulator, a service that needs 10 seconds failed. NativeBuild now waits up to 30 seconds. It still reports a program that exits after one probe. A program that runs but never answers now takes about 32 seconds to fail. The complete round passed after this change.
+
+No times, CPU or memory were compared.
+
 ### Service names in guests
 
 **31 December 2026 · NB-39.** Services in one checkout now find each other by name. The [disposable stack](../tests/check_stack_live.py) with PostgreSQL, a migration, an API and a web server passed five times in a row on names alone, including a replacement. The first version failed in all three runs. It verified every peer before it copied the names, about 250 ms after the program started, and the migration had already given up. Now NativeBuild prepares the known names before the start and copies them first.
