@@ -7,6 +7,9 @@ import unittest
 from unittest.mock import Mock, call
 
 ROOT = Path(__file__).resolve().parents[2]
+
+from test_mcp import BINARY
+
 SPEC = importlib.util.spec_from_file_location("planner", ROOT / "skills/nativebuild/scripts/plan.py")
 planner = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(planner)
@@ -42,6 +45,13 @@ class Planning(unittest.TestCase):
             call(self.binary, "capabilities", "--json")])
         self.assertNotIn("d" * 64, json.dumps(result))
         return result
+
+    def test_accepts_this_release_line(self):
+        installed = json.loads(subprocess.check_output([BINARY, "capabilities", "--json"]))
+        self.assertTrue(planner.compatible(installed))
+        self.assertTrue(planner.compatible(catalog("0.1.12")))
+        for version in ("0.2.0", "0.1", "0.1.1-beta", None):
+            self.assertFalse(planner.compatible(catalog(version)))
 
     def test_scoped(self):
         result = self.propose(self.hint)

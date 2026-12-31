@@ -82,6 +82,7 @@ class Approve(Base):
                 window.answer(answer)
                 self.assertEqual(wait(client, job)["status"], status)
         self.assertIn(f"project: {self.app}", window.text)
+        self.assertNotIn("Ignored", window.text)
         self.assertIn("run code from this project", window.text)
         window.close()
         self.assertEqual(self.ask(client)["status"], "review_only")

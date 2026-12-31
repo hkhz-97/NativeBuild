@@ -106,8 +106,11 @@ fn ready(fds: [RawFd; 2]) -> io::Result<[bool; 2]> {
 }
 
 fn decide(mut peer: UnixStream, keyboard: &mut File) -> R<()> {
-    peer.set_read_timeout(Some(Duration::from_secs(4)))?;
-    peer.set_write_timeout(Some(Duration::from_secs(4)))?;
+    let limit = Some(Duration::from_secs(4));
+    // macOS refuses these settings once the other side has left.
+    if peer.set_read_timeout(limit).is_err() || peer.set_write_timeout(limit).is_err() {
+        return Ok(());
+    }
     let mut raw = Vec::new();
     BufReader::new(peer.try_clone()?.take(MAX_REQUEST)).read_until(b'\n', &mut raw)?;
     if raw.is_empty() {

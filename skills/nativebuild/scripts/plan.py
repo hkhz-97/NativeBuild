@@ -18,8 +18,8 @@ def compatible(catalog):
     data = dict(catalog)
     fingerprint = data.pop("fingerprint", None)
     canonical = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return (type(data.get("schema_version")) is int and data["schema_version"] == 1
-            and data.get("binary_version") == "0.1.0"
+    return bool(type(data.get("schema_version")) is int and data["schema_version"] == 1
+            and re.fullmatch(r"0\.1\.\d+", str(data.get("binary_version")))
             and data.get("project_eligibility") == "inspect"
             and hashlib.sha256(canonical.encode()).hexdigest() == fingerprint
             and {"inspect", "test", "index"} <= {
