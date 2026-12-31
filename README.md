@@ -16,11 +16,11 @@ Open a terminal in your project and run:
 curl -fsSL https://raw.githubusercontent.com/hkhz-97/NativeBuild/main/install.sh | bash
 ```
 
-The [script](install.sh) downloads the latest release, checks it and puts the command in `~/.local/bin`. It then looks for Claude Code, Codex, Cursor and OpenCode, and gives each one it finds the skills and the MCP server. Claude Code and Cursor get both as a plugin. Restart those clients afterward.
+The [script](install.sh) downloads the latest release, checks it and puts the command in `~/.local/bin`. Install it once for all your projects. The script then looks for Claude Code, Codex, Cursor and OpenCode, and gives each one it finds the skills and the MCP server. Claude Code and Cursor get both as a plugin. Restart those clients afterward.
 
 You need an Apple silicon Mac. The script does not use `sudo`. The release has an ad hoc signature and is not notarized by Apple.
 
-- **Projects.** Clients can only use projects that you add. The script adds the Git checkout you run it in. Run it again in another project to add that one too, or pass `--project DIR`.
+- **Projects.** NativeBuild works in the Git project in which you open the client. For Cursor, or to reach a second project from the same session, end the command with `bash -s -- --project DIR`.
 - **Update.** Run the same command again.
 - **Command only.** End the command with `bash -s -- --no-agents`.
 - **Build it yourself.** End the command with `bash -s -- --build`. This needs Apple's command line tools and [Rust](https://rustup.rs).
@@ -33,7 +33,21 @@ Clients can inspect a project right away. Before they can run anything, open a s
 nativebuild approve
 ```
 
-Ask your agent to run the tests. The second terminal shows the project, the command and what it writes. Type `y` and Enter to allow that one request. Any other answer refuses it. Nothing can run while this window is closed.
+Ask your agent to run the tests. The second terminal shows the project, the command and what it writes. Type `y` and Enter to allow that one request. Any other answer refuses it.
+
+To answer less often, choose a mode once in your own terminal. It applies to all your projects and running clients:
+
+```sh
+nativebuild mode checks
+```
+
+| Mode | What runs without asking |
+|-|-|
+| `ask` (default) | Nothing |
+| `checks` | Tests, type checks and builds in a copy of the project |
+| `bypass` | Everything, including stopping containers and deleting volumes |
+
+In `checks`, anything else still needs the approval window. `nativebuild mode` shows the current mode and `nativebuild mode ask` goes back. Checks run your project's code with your permissions, so use `checks` and `bypass` only with projects you trust.
 
 ### Uninstall
 
@@ -211,8 +225,8 @@ Use a distinct `request_key` for each intended run. Retry the same request with 
 The [install script](#install) does this for every client it finds. To do it yourself, `nativebuild agent install` adds the skills and a local MCP entry to Claude Code, Codex, Cursor or OpenCode. First move the release binary outside every checkout you plan to authorize. The first command is a dry run that prints each file and an approval digest. The second applies exactly that change.
 
 ```sh
-nativebuild agent install codex --root /canonical/checkout
-nativebuild agent install codex --root /canonical/checkout --approve DIGEST
+nativebuild agent install codex --current-project
+nativebuild agent install codex --current-project --approve DIGEST
 nativebuild agent status
 ```
 
@@ -227,7 +241,7 @@ Use `claude-code`, `codex`, `cursor` or `opencode`. `upgrade` replaces the insta
 
 `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are honored. Restart the client after a change. Remove remembered tool approvals for this server before uninstalling from Codex.
 
-**An installation cannot run checks by itself.** Every run and change stays `review_only` until you open [`nativebuild approve`](#approve-what-your-agent-runs) and allow it. Any program that runs as you could imitate that window. It stops an agent that only has these tools, not one with full access to your shell.
+**An installation cannot run checks by itself.** Every run and change stays `review_only` until you allow it in [`nativebuild approve`](#approve-what-your-agent-runs) or choose another mode. Any program that runs as you could imitate that window or change the mode. They stop an agent that only has these tools, not one with full access to your shell.
 
 For short CLI calls on **macOS 15 or newer**, you can build a separate release that defers initialization of the background index frameworks until the code needs them. Use Apple's linker with `-delay_framework` support. Pass the version to the final linker only so build-time plugins keep their host settings. The normal Cargo build keeps its original deployment target.
 

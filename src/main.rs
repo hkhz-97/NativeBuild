@@ -7,6 +7,7 @@ mod agent {
     pub mod install;
     pub mod mcp;
     mod metadata;
+    pub mod mode;
     mod queue;
     mod runs;
     mod runtime;
@@ -279,9 +280,17 @@ enum Action {
         /// Canonical absolute checkout path (repeatable). Omit for catalog only
         #[arg(long, value_name = "PATH")]
         root: Vec<PathBuf>,
+        /// Also offer the Git checkout around the working directory, and use it by default
+        #[arg(long)]
+        current_project: bool,
     },
     /// Allow or refuse requests from your coding clients in this terminal
     Approve,
+    /// Show or choose which requests need your answer
+    Mode {
+        #[arg(value_enum)]
+        mode: Option<agent::mode::Mode>,
+    },
     /// Install the skills and MCP entry for a coding client
     #[command(subcommand)]
     Agent(agent::install::Action),
@@ -652,8 +661,12 @@ impl Action {
 fn run(command: Action) -> R<u8> {
     let shortcut = command.shortcut()?;
     let output = match command {
-        Action::Mcp { root } => return agent::mcp::run(root),
+        Action::Mcp {
+            root,
+            current_project,
+        } => return agent::mcp::run(root, current_project),
         Action::Approve => return agent::approve::run(),
+        Action::Mode { mode } => return agent::mode::run(mode),
         Action::Agent(command) => return command.execute(),
         Action::Capabilities { .. } => return agent::catalog::print(),
         Action::Compose(command) => return command.execute(),

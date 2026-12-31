@@ -4,6 +4,7 @@
 use super::approve;
 use super::image;
 use super::mcp::discovery::{relative, Discovery};
+use super::mode::{self, Mode};
 use super::runs::Child;
 use super::runtime;
 use super::stack;
@@ -413,12 +414,33 @@ fn private(server: &Discovery, path: PathBuf) -> Option<PathBuf> {
     .then_some(path)
 }
 
+/// A host with its own reviewer decides on everything.
+fn mode() -> Mode {
+    if std::env::var_os("NATIVEBUILD_MCP_REVIEW_SOCKET").is_some() {
+        Mode::Ask
+    } else {
+        mode::current()
+    }
+}
+
+/// Whether some request can run now, or this one if its review is known.
+pub(super) fn available(server: &Discovery, review: Option<&Value>) -> bool {
+    let decided = match review {
+        Some(review) => mode().allows(review),
+        None => mode() != Mode::Ask,
+    };
+    decided || socket(server).is_some()
+}
+
 pub(super) fn authorize(
     server: &Discovery,
     plan: &Plan,
     handle: &str,
     cancel: &AtomicBool,
 ) -> Reply<()> {
+    if mode().allows(&plan.review) {
+        return Ok(());
+    }
     let path = socket(server).ok_or(REFUSED)?;
     let mut stream = UnixStream::connect(path).map_err(|_| REFUSED)?;
     stream

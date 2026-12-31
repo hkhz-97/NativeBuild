@@ -197,6 +197,8 @@ pub(super) fn describe(path: &str) -> Option<Value> {
             Entry::new("local_admin", &["read_state", "write_state", "read_client_profile", "write_client_profile", "read_tool_identity"])
                 .rule("Without --approve this is a dry run. The digest covers every file and configuration entry.")
                 .rule("Grants no project trust, approval channel or permission to run code."),
+        "mode" => Entry::new("local_admin", &["read_state", "write_state"])
+            .rule("Only a person at a terminal can choose checks or bypass. No MCP tool can change it."),
         "approve" => Entry::new("local_admin", &["read_stdin", "read_state", "write_state"])
             .rule("Needs a person at a terminal. Each answer allows or refuses one request.")
             .rule("Agents must never start or answer it."),

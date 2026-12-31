@@ -34,7 +34,7 @@ fn tools() -> Value {
     );
     inspect["inputSchema"]["not"] = json!({"required":["workers","repeat"]});
     let mut result = json!({"tools":[
-        tool("nativebuild_discover","Read the catalog identity, or every option of one tool. Listed inputs are partial. Omit project with one root.",json!({"tool":{"type":"string"}})),
+        tool("nativebuild_discover","Read the catalog identity, or every option of one tool. Listed inputs are partial. Omit project to use the current one.",json!({"tool":{"type":"string"}})),
         inspect,
         tool("nativebuild_affected_tests","Suggest tests for relative changed paths. Advisory only.",
              json!({"project":project,"changed":{"type":"array","maxItems":256,"items":{"type":"string"}}})),
@@ -312,11 +312,11 @@ impl Connection {
     }
 }
 
-pub fn run(roots: Vec<PathBuf>) -> R<u8> {
+pub fn run(roots: Vec<PathBuf>, current: bool) -> R<u8> {
     let mut connection = Connection {
         phase: Phase::New,
         tools: tools(),
-        discovery: Arc::new(Discovery::open(roots)?),
+        discovery: Arc::new(Discovery::open(roots, current)?),
         runs: Runs::default(),
         events: Events::default(),
         queue: Queue::default(),

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Install NativeBuild for this user, or remove it, and connect the coding clients on this Mac.
-# Run it again to update, or from another project to add that project.
+# Run it again to update.
 set -euo pipefail
 
 REPOSITORY=https://github.com/hkhz-97/NativeBuild
@@ -13,7 +13,7 @@ usage() {
 Usage: install.sh [--project DIR]... [--no-agents] [--build | --binary FILE]
        install.sh --uninstall
 
-  --project DIR  Let coding clients use this checkout. Default: the Git checkout you are in
+  --project DIR  Also offer this checkout when the client is open somewhere else
   --no-agents    Install only the command
   --build        Build the newest source with Rust instead of downloading a release
   --binary FILE  Install this binary
@@ -61,7 +61,7 @@ connect() {
     for client in $CLIENTS; do
         [[ -d $(profile "$client") ]] || continue
         found=yes
-        local args=(install "$client")
+        local args=(install "$client" --current-project)
         while IFS= read -r root; do
             [[ -z $root ]] || args+=(--root "$root")
         done < <({ offered "$status" "$client"; printf '%s' "$projects"; } | sort -u)
@@ -74,13 +74,13 @@ connect() {
         fi
     done
     [[ -n $found ]] || echo "Found no Claude Code, Codex, Cursor or OpenCode profile. Run this again after you start one."
-    if [[ -n $projects ]]; then
-        printf 'Project: %s\n' "${projects%$'\n'}"
-    elif [[ -n $connected ]]; then
-        echo "No project added. Run this again inside a Git checkout, or pass --project DIR."
+    if [[ -n $connected ]]; then
+        echo "Restart your coding clients. NativeBuild works in every Git project that you open in them."
+        echo "To let them run code, choose one:"
+        echo "  nativebuild approve        Answer each request in a second terminal"
+        echo "  nativebuild mode checks    Run checks and builds without asking"
+        echo "  nativebuild mode bypass    Run everything without asking"
     fi
-    [[ -z $connected ]] || echo "Restart your coding clients. They can inspect a project."
-    [[ -z $connected ]] || echo "To let them run code, open a second terminal and run: nativebuild approve"
     [[ -z $failed ]]
 }
 
@@ -125,7 +125,7 @@ add_project() {
 }
 
 main() {
-    local agents=yes binary="" source="" uninstall="" top bin
+    local agents=yes binary="" source="" uninstall="" bin
     nb=$HOME/.local/bin/nativebuild
     projects=""
     while [[ $# -gt 0 ]]; do
@@ -146,10 +146,6 @@ main() {
 
     mkdir -p "$HOME/.local/bin"
     bin=$(cd "$HOME/.local/bin" && pwd -P)
-    if [[ -z $projects ]] && top=$(git rev-parse --show-toplevel 2>/dev/null); then
-        # A checkout around the command, such as a home directory in Git, could replace it.
-        [[ $bin/ == "$(cd "$top" && pwd -P)"/* ]] || add_project "$top"
-    fi
 
     work=$(mktemp -d "$bin/.nativebuild.XXXXXX")
     trap 'rm -rf "$work"' EXIT

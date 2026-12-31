@@ -13,10 +13,10 @@ from test_runs import Runs as Base
 
 
 class Window:
-    def __init__(self, env):
+    def __init__(self, env, *args):
         self.pid, self.terminal = pty.fork()
         if self.pid == 0:
-            os.execve(BINARY, [str(BINARY), "approve"], env)
+            os.execve(BINARY, [str(BINARY), *(args or ["approve"])], env)
         self.text = ""
         self.code = None
         threading.Thread(target=self.read, daemon=True).start()
@@ -85,6 +85,31 @@ class Approve(Base):
         self.assertNotIn("Ignored", window.text)
         self.assertIn("run code from this project", window.text)
         window.close()
+        self.assertEqual(self.ask(client)["status"], "review_only")
+
+    def choose(self, mode, says):
+        terminal = Window(self.env, "mode", mode)
+        self.addCleanup(terminal.close)
+        terminal.expect(says)
+
+    def test_modes(self):
+        client = self.client()
+        for mode in ("checks", "bypass"):
+            result = subprocess.run([BINARY, "mode", mode], env=self.env, capture_output=True,
+                                    text=True, stdin=subprocess.DEVNULL)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("your own terminal", result.stderr)
+        self.assertEqual(self.ask(client)["status"], "review_only")
+        self.choose("checks", "without asking")
+        self.assertTrue(data(client.call("discover"))["execution"])
+        self.assertEqual(wait(client, self.ask(client))["status"], "passed")
+        # Later edits would run without another decision.
+        watch = dict(project=str(self.app), task="check")
+        self.assertEqual(self.submit(client, "watch", **watch)["status"], "review_only")
+        self.choose("bypass", "without asking")
+        self.assertEqual(wait(client, self.ask(client))["status"], "passed")
+        self.assertNotEqual(self.submit(client, "watch", **watch)["status"], "review_only")
+        subprocess.run([BINARY, "mode", "ask"], env=self.env, check=True, capture_output=True)
         self.assertEqual(self.ask(client)["status"], "review_only")
 
     def test_earlier_keys_do_not_answer(self):

@@ -9,8 +9,8 @@ VERSION = "2025-11-25"
 
 
 class Client:
-    def __init__(self, binary, roots=(), **options):
-        args = [arg for path in roots for arg in ("--root", str(path))]
+    def __init__(self, binary, roots=(), current=False, **options):
+        args = ["--current-project"] * current + [arg for path in roots for arg in ("--root", str(path))]
         self.proc = subprocess.Popen([binary, "mcp", *args], stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
         self.sequence = 0

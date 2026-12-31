@@ -13,7 +13,8 @@ use std::time::Duration;
 type Reply<T> = Result<T, &'static str>;
 const MAX_CHILD: u64 = 1024 * 1024;
 const RESTART: &str = "CLI changed or incompatible. Restart with the trusted NativeBuild binary.";
-const PROJECT: &str = "Choose one configured canonical checkout. Reconfigure if it moved.";
+const PROJECT: &str =
+    "Choose one configured canonical checkout, or start the client in a Git checkout.";
 const UNAVAILABLE: &str = "Discovery unavailable. Check project metadata and local dependencies.";
 const BAD_PATH: &str = "Use checkout-relative changed files without links or traversal.";
 
@@ -66,16 +67,29 @@ pub(in crate::agent) fn relative(root: &Path, path: &str) -> Reply<()> {
     Ok(())
 }
 
+/// The Git checkout around the directory in which the client started this server.
+/// A checkout that holds the home directory or this binary is never offered.
+fn surrounding(exe: &Path) -> Option<PathBuf> {
+    let start = std::env::current_dir().ok()?.canonicalize().ok()?;
+    let root = start.ancestors().find(|dir| dir.join(".git").exists())?;
+    let home = PathBuf::from(std::env::var_os("HOME")?)
+        .canonicalize()
+        .ok()?;
+    (!home.starts_with(root) && !exe.starts_with(root)).then(|| root.to_owned())
+}
+
 pub(in crate::agent) struct Discovery {
     exe: PathBuf,
     id: BinaryId,
     roots: BTreeMap<PathBuf, (u64, u64)>,
+    /// The project of calls that name none.
+    default: Option<PathBuf>,
     summary: Value,
     known_tasks: BTreeSet<String>,
 }
 
 impl Discovery {
-    pub(in crate::agent) fn open(allowed: Vec<PathBuf>) -> R<Self> {
+    pub(in crate::agent) fn open(allowed: Vec<PathBuf>, current: bool) -> R<Self> {
         let exe = std::env::current_exe()?.canonicalize()?;
         let mut roots = BTreeMap::new();
         for path in allowed {
@@ -84,10 +98,23 @@ impl Discovery {
                 return Err(PROJECT.into());
             }
         }
+        let mut default = current.then(|| surrounding(&exe)).flatten();
+        if let Some(path) = &default {
+            match directory(path) {
+                Ok(id) => {
+                    roots.insert(path.clone(), id);
+                }
+                Err(_) => default = None,
+            }
+        }
+        if default.is_none() && !current && roots.len() == 1 {
+            default = roots.keys().next().cloned();
+        }
         let mut server = Self {
             id: identity(&exe)?,
             exe,
             roots,
+            default,
             summary: Value::Null,
             known_tasks: BTreeSet::new(),
         };
@@ -123,8 +150,10 @@ impl Discovery {
                 .roots
                 .get_key_value(Path::new(name))
                 .filter(|(path, _)| path.as_os_str() == name),
-            None if self.roots.len() == 1 => self.roots.first_key_value(),
-            None => None,
+            None => self
+                .default
+                .as_ref()
+                .and_then(|path| self.roots.get_key_value(path)),
         }
         .ok_or(PROJECT)?;
         if *id != directory(root)? {
@@ -355,7 +384,7 @@ impl Discovery {
         self.current()?;
         if name == "nativebuild_discover" {
             let mut summary = self.summary.clone();
-            summary["execution"] = json!(super::super::approval::socket(self).is_some());
+            summary["execution"] = json!(super::super::approval::available(self, None));
             return Ok(summary);
         }
         let project = args["project"].as_str();

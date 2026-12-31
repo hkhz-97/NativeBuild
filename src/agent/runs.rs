@@ -486,7 +486,7 @@ impl Runs {
         if active.count() >= 4 {
             return Err("Four requests are active. Wait for one to finish.");
         }
-        let host = approval::socket(server).is_some();
+        let host = approval::available(server, None);
         let (plan, launch) = if name == "nativebuild_watch" {
             let (plan, second) = Plan::watch(server, args)?;
             for plan in std::iter::once(&plan).chain(&second) {
@@ -513,6 +513,7 @@ impl Runs {
         if let Launch::Watch(Some(second)) = &launch {
             review["also"] = second.review.clone();
         }
+        let host = host && approval::available(server, Some(&review));
         let session = match &launch {
             Launch::Session(lease) => Some(lease.slot()),
             _ => None,
@@ -532,7 +533,7 @@ impl Runs {
             job.set(
                 "review_only",
                 true,
-                json!({"message":"Nothing ran. No approval window is open. Ask the user to run nativebuild approve in their own terminal, then submit a new request."}),
+                json!({"message":"Nothing ran. This request needs an answer and no approval window is open. Ask the user to run nativebuild approve in their own terminal, then submit a new request."}),
             );
             None
         } else {

@@ -28,6 +28,9 @@ pub enum Action {
         /// Canonical absolute checkout path to offer (repeatable). Omit for catalog only
         #[arg(long, value_name = "PATH")]
         root: Vec<PathBuf>,
+        /// Offer the Git checkout in which the client is open, in every project
+        #[arg(long)]
+        current_project: bool,
     },
     /// Report installed clients, manual edits and version differences
     Status,
@@ -59,6 +62,8 @@ struct Installed {
     binary: PathBuf,
     fingerprint: String,
     roots: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    current_project: bool,
     tree: PathBuf,
     /// SHA-256 per relative path.
     files: std::collections::BTreeMap<String, String>,
@@ -137,7 +142,7 @@ struct Plan {
     review: Value,
 }
 
-fn plan(client: Client, action: &str, roots: Option<&[PathBuf]>) -> R<Plan> {
+fn plan(client: Client, action: &str, offer: Option<(&[PathBuf], bool)>) -> R<Plan> {
     let record = load(client)?;
     let installed = record
         .as_ref()
@@ -149,10 +154,15 @@ fn plan(client: Client, action: &str, roots: Option<&[PathBuf]>) -> R<Plan> {
     let mut next = None;
     let mut duplicates = vec![];
     if action != "uninstall" {
-        let roots = match roots {
-            Some(roots) => checked(roots)?,
-            None => checked(&installed.ok_or("Not installed for this client")?.roots)?,
+        let (roots, current_project) = match offer {
+            Some(offer) => offer,
+            None => {
+                let installed = installed.ok_or("Not installed for this client")?;
+                (installed.roots.as_slice(), installed.current_project)
+            }
         };
+        let roots = checked(roots)?;
+        let args = profile::arguments(&roots, current_project)?;
         let binary = std::env::current_exe()?.canonicalize()?;
         if roots.iter().any(|root| binary.starts_with(root)) {
             return Err(
@@ -162,14 +172,15 @@ fn plan(client: Client, action: &str, roots: Option<&[PathBuf]>) -> R<Plan> {
         }
         let profile = Profile::locate(client)?;
         duplicates = profile.duplicates();
-        files = profile.files(&binary, &roots)?;
+        files = profile.files(&binary, &args)?;
         next = Some(Installed {
             fingerprint: fingerprint()?,
             tree: profile.tree.clone(),
             files: tree::hashes(&files),
-            entry: profile.entry(&binary, &roots, record.as_ref())?,
+            entry: profile.entry(&binary, &args, record.as_ref())?,
             binary,
             roots,
+            current_project,
         });
     }
     let place = next.as_ref().or(installed).ok_or("Nothing to change")?;
@@ -204,11 +215,12 @@ fn plan(client: Client, action: &str, roots: Option<&[PathBuf]>) -> R<Plan> {
         } else {
             ["write this directory", "add one configuration entry if the client needs it"]
         },
-        "grants":"No project trust and no permission to run code. Tools stay review-only until you open nativebuild approve and allow a request."});
+        "grants":"No project trust and no permission to run code. Tools stay review-only until you allow a request in nativebuild approve or choose another nativebuild mode."});
     if let Some(next) = &next {
         review["binary"] = json!(next.binary);
         review["catalog"] = json!(next.fingerprint);
         review["roots"] = json!(next.roots);
+        review["current_project"] = json!(next.current_project);
         review["files"] = json!(next.files);
     }
     if let Some(config) = config {
@@ -377,7 +389,7 @@ fn status() -> R<Value> {
         };
         rows.push(
             json!({"client":client.id(),"state":state,"directory":item.tree,
-            "binary":item.binary,"catalog":item.fingerprint,"roots":item.roots}),
+            "binary":item.binary,"catalog":item.fingerprint,"roots":item.roots,"current_project":item.current_project}),
         );
     }
     Ok(json!({"clients":rows}))
@@ -385,17 +397,24 @@ fn status() -> R<Value> {
 
 impl Action {
     pub fn execute(self) -> R<u8> {
-        let (action, target, roots) = match self {
+        let (action, target, offer) = match self {
             Self::Status => {
                 println!("{}", status()?);
                 return Ok(0);
             }
-            Self::Install { target, root } => ("install", target, Some(root)),
+            Self::Install {
+                target,
+                root,
+                current_project,
+            } => ("install", target, Some((root, current_project))),
             Self::Upgrade { target } => ("upgrade", target, None),
             Self::Uninstall { target } => ("uninstall", target, None),
         };
+        let offer = offer
+            .as_ref()
+            .map(|(roots, current)| (roots.as_slice(), *current));
         let Some(approval) = target.approve else {
-            println!("{}", plan(target.client, action, roots.as_deref())?.review);
+            println!("{}", plan(target.client, action, offer)?.review);
             return Ok(0);
         };
         let lock = File::options()
@@ -406,7 +425,7 @@ impl Action {
             .open(store()?.join("lock"))?;
         lock.try_lock()
             .map_err(|_| "Another installation is running")?;
-        let plan = plan(target.client, action, roots.as_deref())?;
+        let plan = plan(target.client, action, offer)?;
         if plan.review["approval"] != approval {
             return Err("The review changed. Run the command without --approve again".into());
         }

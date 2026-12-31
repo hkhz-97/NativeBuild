@@ -7,6 +7,8 @@ import tarfile
 import tempfile
 import unittest
 
+from mcp_client import Client
+from review_host import data
 from test_install import CLIENTS, JSON, PLACES, ROOT, TOML
 from test_mcp import BINARY
 
@@ -53,7 +55,7 @@ class InstallScript(unittest.TestCase):
         rows = self.clients()
         self.assertEqual({name: row["state"] for name, row in rows.items()},
                          {name: "installed" if name == "codex" else "absent" for name in CLIENTS})
-        self.assertEqual(rows["codex"]["roots"], [str(project)])
+        self.assertEqual((rows["codex"]["roots"], rows["codex"]["current_project"]), ([], True))
         self.assertEqual(rows["codex"]["binary"], str(self.command))
         self.assertTrue((self.home / ".codex/config.toml").read_text().startswith(TOML))
 
@@ -63,8 +65,8 @@ class InstallScript(unittest.TestCase):
         (self.home / ".codex/config.toml").write_text(TOML)
         (self.home / ".config/opencode/opencode.json").write_text(JSON)
         one, two = self.checkout("one"), self.checkout("two")
-        self.install(cwd=one)
-        self.install(cwd=two)
+        self.install("--project", one)
+        self.install("--project", two)
         self.install()
         for name, row in self.clients().items():
             self.assertEqual((name, row["state"], row["roots"]), (name, "installed", [str(one), str(two)]))
@@ -102,11 +104,22 @@ class InstallScript(unittest.TestCase):
         self.assertIn("No NativeBuild from this script", self.run_script("--uninstall", code=1))
         self.assertTrue(self.command.is_symlink())
 
-    def test_never_offers_a_checkout_around_the_command(self):
+    def test_one_install_serves_the_project_in_which_the_client_is_open(self):
         (self.home / ".codex").mkdir()
+        self.install()
+        one, two = self.checkout("one"), self.checkout("two")
+        (one / "src").mkdir()
         subprocess.run(["git", "init", "--quiet", self.home], check=True, env=self.env)
-        self.assertIn("No project added", self.install(cwd=self.home))
-        self.assertEqual(self.clients()["codex"]["roots"], [])
+        for folder, count in ((one / "src", 1), (two, 1), (self.home, 0), (self.base, 0)):
+            with self.subTest(folder=folder.name):
+                client = Client(self.command, current=True, env=self.env, cwd=folder)
+                try:
+                    client.initialize()
+                    self.assertEqual(data(client.call("discover"))["configured_roots"], count)
+                    other = client.call("inspect", project=str(two if folder != two else one))
+                    self.assertTrue(other["result"]["isError"])
+                finally:
+                    client.close()
 
     def test_download(self):
         release = self.base / "release"

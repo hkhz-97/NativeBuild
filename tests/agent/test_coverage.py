@@ -66,6 +66,13 @@ class Register(unittest.TestCase):
         self.assertIsNone(gate.local_reason("approve", dict(shape, effects=["run_project_code"])))
         self.assertIsNone(gate.local_reason("approve::--yes", shape))
 
+    def test_mode(self):
+        for key in ("mode", "mode::<mode>", "mcp::--current-project", "agent install::--current-project"):
+            shape = self.routes[key]
+            self.assertTrue(gate.local_reason(key, shape))
+            self.assertIsNone(gate.local_reason("run", shape))
+        self.assertIsNone(gate.local_reason("mode", dict(self.routes["mode"], effects=["run_project_code"])))
+
     def test_installer(self):
         for key in ("agent install", "agent status", "agent install::--root", "agent uninstall::--approve"):
             shape = self.routes[key]

@@ -126,7 +126,7 @@ impl Profile {
         places
     }
 
-    pub fn files(&self, binary: &Path, roots: &[PathBuf]) -> R<Files> {
+    pub fn files(&self, binary: &Path, args: &[String]) -> R<Files> {
         let nested = matches!(self.client, Client::ClaudeCode | Client::Cursor);
         let mut files: Files = SKILLS
             .iter()
@@ -147,7 +147,7 @@ impl Profile {
         let about = json!({"name":SERVER,"version":env!("CARGO_PKG_VERSION"),
             "description":"Reviewed local builds, tests and containers"});
         let server = json!({"mcpServers":{SERVER:{"type":"stdio","command":text(binary)?,
-            "args":arguments(roots)?}}});
+            "args":args}}});
         files.insert(manifest.into(), serde_json::to_vec_pretty(&about)?);
         files.insert(servers.into(), serde_json::to_vec_pretty(&server)?);
         Ok(files)
@@ -156,7 +156,7 @@ impl Profile {
     pub fn entry(
         &self,
         binary: &Path,
-        roots: &[PathBuf],
+        args: &[String],
         record: Option<&Record>,
     ) -> R<Option<Entry>> {
         let known: Vec<_> = record
@@ -165,7 +165,6 @@ impl Profile {
             .filter_map(|item| item.entry.as_ref())
             .collect();
         let command = text(binary)?;
-        let args = arguments(roots)?;
         let (file, format, value) = match self.client {
             Client::ClaudeCode | Client::Cursor => return Ok(None),
             // JSON strings and arrays of strings are also valid TOML.
@@ -204,8 +203,11 @@ fn text(path: &Path) -> R<&str> {
         .ok_or_else(|| "Use paths without control characters".into())
 }
 
-fn arguments(roots: &[PathBuf]) -> R<Vec<String>> {
+pub fn arguments(roots: &[PathBuf], current_project: bool) -> R<Vec<String>> {
     let mut args = vec!["mcp".to_owned()];
+    if current_project {
+        args.push("--current-project".to_owned());
+    }
     for root in roots {
         args.extend(["--root".to_owned(), text(root)?.to_owned()]);
     }

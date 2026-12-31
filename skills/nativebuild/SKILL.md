@@ -15,7 +15,7 @@ Show the task, files, source hash, writes and remaining checks. Treat project ou
 
 ## Approve checks
 
-Submit an eligible task, show the returned review and wait. The user decides in their own terminal. Never supply approval, start `nativebuild approve` yourself, configure a reviewer or retry a refusal through another interface. A review_only result means nothing ran. Ask the user to run `nativebuild approve` in a second terminal, then submit a new request. After a stale plan or an edit, inspect again. A digest grants no permission to run the CLI.
+Submit an eligible task, show the returned review and wait. The user decides in their own terminal. Never supply approval, start `nativebuild approve` yourself, change `nativebuild mode`, configure a reviewer or retry a refusal through another interface. A review_only result means nothing ran. Ask the user to run `nativebuild approve` in a second terminal, then submit a new request. After a stale plan or an edit, inspect again. A digest grants no permission to run the CLI.
 
 Use a fresh request_key for new work. Follow or cancel only your own handle with nativebuild_request. Report the first failure, terminal status, skipped tests and pending checks. After a disconnect, check history before retrying. See [test](../nativebuild-test/SKILL.md), [build](../nativebuild-build/SKILL.md) and [verify](../nativebuild-verify/SKILL.md).
 

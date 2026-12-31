@@ -99,7 +99,8 @@ def installer_reason(key, shape):
     elif path != "agent status" and (
             (option == "<client>" and shape.get("allowed_values") == ["claude-code", "codex", "cursor", "opencode"])
             or (option == "--approve" and shape.get("id") == "approve")
-            or (path == "agent install" and option == "--root" and shape.get("repeatable") is True)):
+            or (path == "agent install" and option == "--root" and shape.get("repeatable") is True)
+            or (path == "agent install" and option == "--current-project" and shape.get("id") == "current_project")):
         return "Only the host selects a client, its checkouts and the reviewed change."
     return None
 
@@ -157,6 +158,13 @@ def local_reason(key, shape):
             "arity": {"min": 1, "max": 1}, "id": "root", "long": "--root",
             "repeatable": True, "value_names": ["PATH"]}:
         return "Only the host configures the startup allowlist."
+    if key == "mcp::--current-project" and shape.get("id") == "current_project":
+        return "Only the host configures the startup allowlist."
+    if key == "mode" and (shape.get("category"), shape.get("effects"), shape.get("task_families")) == (
+            "local_admin", ["read_state", "write_state"], []):
+        return "Only a person at a terminal chooses the mode. No tool can approve itself."
+    if key == "mode::<mode>" and shape.get("allowed_values") == ["ask", "checks", "bypass"]:
+        return "Only a person at a terminal chooses the mode. No tool can approve itself."
     if key == "approve" and (shape.get("category"), shape.get("effects"), shape.get("task_families")) == (
             "local_admin", ["read_stdin", "read_state", "write_state"], []):
         return "Only a person at a terminal answers requests. No tool can approve itself."
