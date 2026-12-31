@@ -146,7 +146,27 @@ def storage_reason(key, shape):
     return None
 
 
+DEVELOPMENT = {
+    "compose start": ["read_project", "read_env_files", "network", "query_runtime", "write_state", "download_runtime",
+                      "start_vm", "run_guest_code", "start_service", "stop_service", "remove_service",
+                      "project_network", "bind_loopback", "write_volume"],
+    "compose stop": ["query_runtime", "read_state", "write_state", "stop_service", "remove_service", "delete_volume"],
+    "compose status": ["query_runtime", "read_state"],
+}
+
+
+def development_reason(key, shape):
+    path, _, option = key.partition("::")
+    if path not in DEVELOPMENT or option == "--help":
+        return None
+    if option or (shape.get("category"), shape.get("effects"), shape.get("task_families")) == ("local_admin", DEVELOPMENT[path], []):
+        return "Only the CLI runs development services. The user answers at the terminal or approves the exact review."
+    return None
+
+
 def local_reason(key, shape):
+    if reason := development_reason(key, shape):
+        return reason
     if reason := installer_reason(key, shape) or transfer_reason(key, shape) or storage_reason(key, shape):
         return reason
     if key == "mcp" and shape == {

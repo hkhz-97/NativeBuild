@@ -145,7 +145,7 @@ Optionally select one `--worker apple|buildkit|docker`. The report records wheth
 | Health | `CMD` with `5s` interval and 5 retries | Unknown probe form or simultaneous disable and test |
 | Restart | `no` or `on-failure:3` with a limit of 1–10 | `always` or an unbounded retry policy |
 | Networks and aliases | Project network, `internal: true` and alias `storage` | Undefined or external network, invalid alias or name collision |
-| Ports | `127.0.0.1:18080:8080` or equivalent long form, TCP ports 2–65535 | Wildcard address, UDP, host collision or repeated guest port |
+| Ports | `127.0.0.1:18080:8080` or equivalent long form, TCP ports 2–65535. Without an address, `18080:8080` also means `127.0.0.1` | Wildcard address, UDP, host collision or repeated guest port |
 | Volumes | Declared `records:/data` or anonymous `/cache` | Undeclared name, external driver or duplicate target in one file |
 | Bind mounts | Existing `./app:/source:ro` | Write access, hidden path, socket or link outside the checkout |
 | Temporary storage | `tmpfs: [/tmp]` | Relative target or collision with a volume |

@@ -321,6 +321,16 @@ pub(super) fn describe(path: &str) -> Option<Value> {
 
         "compose plan" => Entry::new("planning", &["read_project", "read_env_files"])
             .compose_options(),
+        "compose start" => Entry::new("local_admin", &[
+            "read_project", "read_env_files", "network", "query_runtime", "write_state", "download_runtime",
+            "start_vm", "run_guest_code", "start_service", "stop_service", "remove_service",
+            "project_network", "bind_loopback", "write_volume",
+        ])
+            .compose_options()
+            .rule("Development only. Pulls images by tag and gives guests outbound network access. Asks at a terminal, otherwise prints a review unless --approve matches."),
+        "compose stop" => Entry::new("local_admin", &["query_runtime", "read_state", "write_state", "stop_service", "remove_service", "delete_volume"])
+            .rule("Touches only what compose start created for this project. --delete-volumes needs its own answer or digest."),
+        "compose status" => Entry::new("local_admin", &["query_runtime", "read_state"]),
         "compose recover" => Entry::new("stack", &[
             "read_state", "query_runtime", "write_state", "use_scheduler", "stop_service", "remove_service",
             "start_service", "start_vm", "run_guest_code", "project_network", "bind_loopback",

@@ -1343,6 +1343,19 @@ The memory of the Apple Container guests and its helper processes was not measur
 
 Release `103338ea5db5`, Apple Container 1.7.1, Docker Engine 29.9.2, macOS 27.2.1, Apple M5 with 16 GiB. The order alternated. Both sides used a read-only root file system, two CPUs, 2 GiB of memory and no capabilities. Docker published ports on a bridge network and NativeBuild used a host-only network. Other applications were open, with about 9 to 11 GiB of swap in use. The 5% limit in NB-42 is not met.
 
+### First trial of `compose start`
+
+31 December 2026, Apple M5 with 16 GiB, Apple Container 1.7.1, `postgres:18-alpine` already pulled. Each time is a single run without a Docker comparison, CPU or memory measurement, so do not use it to rank the tools.
+
+| Step | Wall time |
+|-|-:|
+| First start of PostgreSQL with a new volume | 3.85 s |
+| Start again while it runs | 0.22 s |
+| Start after `compose stop`, same data | 1.39 s |
+| PostgreSQL, one migration job and a second service | 4.91 s |
+
+An earlier build shared service names after each start. The migration then ran before it could find `db` and failed. Guests now mount the names file from the start.
+
 ### Compose settings compared with Docker Compose
 
 **29 December 2026.** `compose plan` resolved the same settings as Docker Compose 5.6.1 in **all 20 cases that it accepted**. It blocked the other 9 cases. The [check](../tests/check_compose_reference.py) covers the bundled example, file discovery, merges, profiles, service targets, dependencies, ports, volumes, networks and variables. It runs only `docker-compose config`, which needs no engine.

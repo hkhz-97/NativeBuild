@@ -83,6 +83,10 @@ fn path() -> R<PathBuf> {
     Ok(state_dir()?.join("approve/mode"))
 }
 
+pub(crate) fn bypassed() -> bool {
+    current() == Mode::Bypass
+}
+
 /// A missing, foreign or unreadable setting means `ask`.
 pub(super) fn current() -> Mode {
     let read = || {

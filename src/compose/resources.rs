@@ -36,12 +36,16 @@ fn port(path: &str, value: &Value, issue: &mut Issue<'_>) -> Option<(u16, u16)> 
         Value::String(s) => {
             let (ports, protocol) = s.split_once('/').unwrap_or((s, "tcp"));
             let mut parts = ports.split(':');
-            let (Some(host), Some(published), Some(target), None) =
-                (parts.next(), parts.next(), parts.next(), parts.next())
-            else {
-                issue(path, "explicit_loopback_required");
-                return None;
-            };
+            // Docker would publish a port without an address on every interface.
+            let (host, published, target) =
+                match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                    (Some(host), Some(published), Some(target), None) => (host, published, target),
+                    (Some(published), Some(target), None, None) => ("127.0.0.1", published, target),
+                    _ => {
+                        issue(path, "published_port_required");
+                        return None;
+                    }
+                };
             (
                 Some(host),
                 decimal(published),
@@ -57,7 +61,7 @@ fn port(path: &str, value: &Value, issue: &mut Issue<'_>) -> Option<(u16, u16)> 
                 issue,
             );
             (
-                value["host_ip"].as_str(),
+                map.get("host_ip").map_or(Some("127.0.0.1"), Value::as_str),
                 number(&value["published"]),
                 number(&value["target"]),
                 map.get("protocol").map_or(Some("tcp"), Value::as_str),
@@ -296,16 +300,19 @@ mod tests {
             json!(["127.0.0.1:18080:8080/tcp"]),
             json!([{"host_ip":"127.0.0.1","published":"18080","target":8080}]),
             expected.clone(),
+            // Docker opens these on every interface. Here they stay on this Mac.
+            json!(["18080:8080"]),
+            json!([{"published":"18080","target":8080}]),
         ] {
             assert_eq!(run("ports", ports), (expected.clone(), vec![]));
         }
         for invalid in [
-            json!("80:80"),
+            json!("8080"),
             json!(8080),
             json!("127.0.0.1:80-81:80-81"),
             json!("0.0.0.0:80:80"),
             json!("127.0.0.1:80:80/udp"),
-            json!({"published":"18080","target":8080}),
+            json!({"host_ip":null,"published":"18080","target":8080}),
             json!("127.0.0.1:65536:1"),
             json!({"host_ip":"127.0.0.1","published":true,"target":80}),
             json!({"host_ip":"127.0.0.1","published":81,"target":80,"mode":"host"}),

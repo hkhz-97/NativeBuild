@@ -6,6 +6,7 @@ description: Answer which services a compose.yaml would start, in what order and
 Read nativebuild_compose with action `plan` first. Name `services` to preview part of the stack. Dependencies are included. Report the order, blockers and required approvals. A preview starts nothing.
 
 - **Start.** Submit nativebuild_stack with action `up` and one local layout per service. Name each one-time job in `jobs`. A `blocked` reply lists what to fix.
+- **Development services.** For an ordinary Compose file, such as a local database, `nativebuild compose start` pulls the images and runs them. The nativebuild_stack tool cannot do this. Ask the user to run it in their own terminal.
 - **Replace one service.** Set `replace` on `up`. Mention downtime and lost temporary data.
 - **Tear down.** Submit `down`. It keeps named volumes and clears the records of selected jobs, so a later start can run them again.
 - **Interrupted replacement.** Read `container ps`, then submit `recover` with the service. Do this before any other change. Recovery, teardown and volume deletion are three separate decisions.

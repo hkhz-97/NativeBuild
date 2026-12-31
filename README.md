@@ -49,6 +49,30 @@ nativebuild mode checks
 
 In `checks`, anything else still needs the approval window. `nativebuild mode` shows the current mode and `nativebuild mode ask` goes back. Checks run your project's code with your permissions, so use `checks` and `bypass` only with projects you trust.
 
+### Run an existing Compose file
+
+For a local database or other development services, run this in the folder with your `compose.yaml` or `docker-compose.yml`. It needs [Apple Container](https://github.com/apple/container/releases/latest) instead of Docker:
+
+```sh
+nativebuild compose start
+```
+
+It shows the services and asks once. Then it pulls missing images, starts one small VM per service in dependency order and waits for the health checks. Your app connects to the same port as before, for example `localhost:5432`.
+
+```sh
+nativebuild compose status
+nativebuild compose stop
+nativebuild compose stop --delete-volumes
+```
+
+`stop` keeps your data. `--delete-volumes` asks before it deletes anything. The volumes are separate from Docker's, so a database starts empty the first time. Stop the Docker version first, because both use the same port.
+
+- **Supported.** Images, environment values and env files, ports, named volumes, read-only folders, health checks, dependencies and one-time jobs such as migrations.
+- **Different from Docker.** Ports open on `127.0.0.1` only. `restart` and `container_name` are ignored, so run `compose start` again after a reboot. New volumes start empty and belong to root.
+- **Refused, with a reason.** `build`, writable folders from your Mac, `privileged`, internal networks, `extends` and YAML anchors.
+
+This is for development. It pulls images by tag and gives services internet access. For verified, offline images use [`nativebuild up`](#start-and-stop-a-local-stack). Agents can use it from the shell, but not yet through MCP.
+
 ### Uninstall
 
 ```sh
@@ -134,7 +158,7 @@ In a [two-CPU trial with 12 TypeScript edits](docs/benchmarks.md#production-buil
 | `docker run` for a test | [An approved task](#try-it) in a private copy on macOS |
 | `docker build` | [A verified ARM64 image](#build-a-linux-image) built by Apple Container, BuildKit or Docker |
 | `docker run` for a Linux image | [One Apple Container VM per container](#run-a-verified-image-on-apple-silicon) |
-| `docker compose up` | [A reviewed local stack](#start-and-stop-a-local-stack) with health checks, a private network and [one-service replacement](#replace-one-stack-service). Services [find each other by name](#start-and-stop-a-local-stack) |
+| `docker compose up` | [`nativebuild compose start`](#run-an-existing-compose-file) for development, or [a reviewed local stack](#start-and-stop-a-local-stack) with health checks, a private network and [one-service replacement](#replace-one-stack-service). Services [find each other by name](#start-and-stop-a-local-stack) |
 | Named volumes | [Volumes with verified backup and restore](#keep-service-data-across-restarts) |
 | `docker push` and `docker pull` | [Approved registry transfers](#transfer-an-image) |
 

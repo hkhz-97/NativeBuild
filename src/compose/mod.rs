@@ -1,5 +1,6 @@
 //! Offline Compose preview. The private merged model can contain secrets.
 //! Only the explicit, value-free projections in this module reach stdout.
+mod dev;
 mod files;
 mod input;
 mod merge;
@@ -21,6 +22,30 @@ use std::path::PathBuf;
 pub(crate) enum Action {
     /// Resolve selected files, profiles and dependencies into a read-only JSON report
     Plan(Options),
+    /// Start the services of a Compose file for local development in Apple Container
+    Start {
+        #[command(flatten)]
+        options: Options,
+        /// Start exactly the reviewed services without a question
+        #[arg(long, value_name = "SHA256")]
+        approve: Option<String>,
+    },
+    /// Stop and remove the services from `compose start`. Keeps their volumes
+    Stop {
+        #[arg(default_value = ".")]
+        project: PathBuf,
+        /// Also delete the data in this project's volumes, after a question
+        #[arg(long)]
+        delete_volumes: bool,
+        /// Delete exactly the reviewed volumes without a question
+        #[arg(long, value_name = "SHA256", requires = "delete_volumes")]
+        approve: Option<String>,
+    },
+    /// List the services from `compose start` with their ports
+    Status {
+        #[arg(default_value = ".")]
+        project: PathBuf,
+    },
     /// Review or finish an interrupted service replacement using its saved identities
     Recover {
         project: PathBuf,
@@ -195,6 +220,13 @@ impl Action {
     pub(crate) fn execute(self) -> R<u8> {
         let options = match self {
             Self::Plan(options) => options,
+            Self::Start { options, approve } => return dev::start(&options, approve.as_deref()),
+            Self::Stop {
+                project,
+                delete_volumes,
+                approve,
+            } => return dev::stop(&project, delete_volumes, approve.as_deref()),
+            Self::Status { project } => return dev::status(&project),
             Self::Recover {
                 project,
                 service,

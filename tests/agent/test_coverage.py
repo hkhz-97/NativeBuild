@@ -73,6 +73,12 @@ class Register(unittest.TestCase):
             self.assertIsNone(gate.local_reason("run", shape))
         self.assertIsNone(gate.local_reason("mode", dict(self.routes["mode"], effects=["run_project_code"])))
 
+    def test_development_services(self):
+        for key in ("compose start", "compose stop::--delete-volumes", "compose status"):
+            self.assertTrue(gate.local_reason(key, self.routes[key]))
+        self.assertIsNone(gate.local_reason("compose start", dict(self.routes["compose start"], effects=["publish_image"])))
+        self.assertIsNone(gate.local_reason("compose plan", self.routes["compose plan"]))
+
     def test_installer(self):
         for key in ("agent install", "agent status", "agent install::--root", "agent uninstall::--approve"):
             shape = self.routes[key]
