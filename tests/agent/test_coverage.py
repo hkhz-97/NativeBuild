@@ -60,6 +60,12 @@ class Register(unittest.TestCase):
             self.assertIsNone(gate.local_reason(key, dict(shape, task_families=["test"])))
         self.assertIsNone(gate.local_reason("mcp::--run", self.routes["mcp::--root"]))
 
+    def test_approval_window(self):
+        shape = self.routes["approve"]
+        self.assertTrue(gate.local_reason("approve", shape))
+        self.assertIsNone(gate.local_reason("approve", dict(shape, effects=["run_project_code"])))
+        self.assertIsNone(gate.local_reason("approve::--yes", shape))
+
     def test_installer(self):
         for key in ("agent install", "agent status", "agent install::--root", "agent uninstall::--approve"):
             shape = self.routes[key]
@@ -348,7 +354,7 @@ class Mapped(unittest.TestCase):
         # Borrow the actual inventory test file for the unchanged backlog.
         import shutil
         (self.root / "tests/agent").mkdir()
-        for name in ("test_coverage.py", "test_install.py"):
+        for name in ("test_coverage.py", "test_install.py", "test_approve.py"):
             shutil.copy(Path(__file__).with_name(name), self.root / "tests/agent" / name)
         shutil.copy(gate.ROOT / "tests/check_registry.py", self.root / "tests")
         for key in selected:

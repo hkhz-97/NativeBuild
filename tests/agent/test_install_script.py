@@ -1,7 +1,9 @@
 """Run install.sh with a finished binary in disposable homes."""
+import hashlib
 import json
 from pathlib import Path
 import subprocess
+import tarfile
 import tempfile
 import unittest
 
@@ -106,11 +108,31 @@ class InstallScript(unittest.TestCase):
         self.assertIn("No project added", self.install(cwd=self.home))
         self.assertEqual(self.clients()["codex"]["roots"], [])
 
+    def test_download(self):
+        release = self.base / "release"
+        release.mkdir()
+        package = release / "nativebuild-arm64.tar.gz"
+        with tarfile.open(package, "w:gz") as archive:
+            archive.add(BINARY, "nativebuild-test/bin/nativebuild")
+        checksum = release / "nativebuild-arm64.tar.gz.sha256"
+        checksum.write_text(f"{hashlib.sha256(package.read_bytes()).hexdigest()}  {package.name}\n")
+        self.env["NATIVEBUILD_DOWNLOADS"] = release.as_uri()
+        self.assertIn("Installed nativebuild", self.run_script())
+        installed = self.command.read_bytes()
+        self.assertEqual(set(self.clients()), set(CLIENTS))
+        package.write_bytes(package.read_bytes() + b"x")
+        self.assertIn("damaged", self.run_script(code=1))
+        checksum.unlink()
+        self.assertIn("checksum is missing", self.run_script(code=1))
+        self.assertEqual(self.command.read_bytes(), installed)
+        self.assertEqual(list(self.command.parent.iterdir()), [self.command])
+
     def test_failures_change_nothing(self):
         broken = self.base / "broken"
         broken.write_text("#!/bin/sh\nexit 1\n")
         self.assertIn("does not start", self.run_script("--binary", broken, code=1))
         self.assertIn("No such directory", self.install("--project", self.base / "missing", code=1))
+        self.env["NATIVEBUILD_DOWNLOADS"] = (self.base / "missing").as_uri()
         self.assertIn("Install Rust first", self.run_script(code=1))
         self.run_script("--unknown", code=2)
         self.assertFalse(self.command.exists())

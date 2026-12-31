@@ -50,3 +50,5 @@ python3 -B packaging/build.py /absolute/path/nativebuild.tar.gz --app
 ```
 
 The builder removes local paths from the binary and refuses unexpected files, personal paths and common credential formats. Pass `--identity` with a Developer ID to sign for another Mac. Notarization is a separate step that this script does not perform.
+
+The builder also writes a `.sha256` file. For the one-line install, build `nativebuild-arm64.tar.gz` from `main` without `--app` and attach both files to a new GitHub release.

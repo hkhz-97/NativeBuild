@@ -16,15 +16,32 @@ Open a terminal in your project and run:
 curl -fsSL https://raw.githubusercontent.com/hkhz-97/NativeBuild/main/install.sh | bash
 ```
 
-The [script](install.sh) builds NativeBuild from this repository and puts it in `~/.local/bin`. It then looks for Claude Code, Codex, Cursor and OpenCode, and gives each one it finds the skills and the MCP server. Claude Code and Cursor get both as a plugin. Restart those clients afterward.
+The [script](install.sh) downloads the latest release, checks it and puts the command in `~/.local/bin`. It then looks for Claude Code, Codex, Cursor and OpenCode, and gives each one it finds the skills and the MCP server. Claude Code and Cursor get both as a plugin. Restart those clients afterward.
 
-You need an Apple silicon Mac, Apple's command line tools and [Rust](https://rustup.rs). The script does not use `sudo`.
+You need an Apple silicon Mac. The script does not use `sudo`. The release has an ad hoc signature and is not notarized by Apple.
 
 - **Projects.** Clients can only use projects that you add. The script adds the Git checkout you run it in. Run it again in another project to add that one too, or pass `--project DIR`.
-- **Permissions.** Clients can inspect a project. They cannot run code until you [set up approvals](#install-for-a-coding-client).
 - **Update.** Run the same command again.
 - **Command only.** End the command with `bash -s -- --no-agents`.
-- **Remove.** End the command with `bash -s -- --uninstall`. This keeps your project history in `~/.nativebuild`.
+- **Build it yourself.** End the command with `bash -s -- --build`. This needs Apple's command line tools and [Rust](https://rustup.rs).
+
+### Approve what your agent runs
+
+Clients can inspect a project right away. Before they can run anything, open a second terminal and keep this running:
+
+```sh
+nativebuild approve
+```
+
+Ask your agent to run the tests. The second terminal shows the project, the command and what it writes. Type `y` and Enter to allow that one request. Any other answer refuses it. Nothing can run while this window is closed.
+
+### Uninstall
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hkhz-97/NativeBuild/main/install.sh | bash -s -- --uninstall
+```
+
+This removes the command, skills, plugins and MCP entries. Your projects and the history in `~/.nativebuild` stay.
 
 ## Benchmarks
 
@@ -173,7 +190,7 @@ For MCP, configure a local stdio client to launch that executable with `mcp --ro
 
 This pilot implements the [2025-11-25 MCP lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle). It offers five read-only tools. `nativebuild_discover` reports the catalog identity. Pass it a tool name to read every option of that tool, because the initial list shows only common fields. `nativebuild_inspect` lists eligible tasks and any task-specific source hashes. `nativebuild_affected_tests` suggests files for an edit. `nativebuild_events` with `watch` follows later edits and returns the newest suggestion. Omit `watch` to stop. `nativebuild_history` returns the last five runs as snapshots. Discovery never runs project code, probes executable versions or repairs queue state.
 
-The [local execution pilot](docs/agent-integration.md#nb-53--run-a-reviewed-project-task) adds `nativebuild_diagnose`, `nativebuild_run_task`, `nativebuild_test`, `nativebuild_verify` and `nativebuild_build`. Without a trusted approval channel these return a review only. A digest alone cannot authorize a run. For interactive review, configure the stdio client to launch `python3 -B tools/review_mcp.py --binary /absolute/path/to/nativebuild --root /canonical/checkout` from this repository. The host needs a separate controlling terminal for each decision. Review the inputs, writes and commands before allowing a request. Even a disposable copy runs project code with your permissions.
+The [local execution pilot](docs/agent-integration.md#nb-53--run-a-reviewed-project-task) adds `nativebuild_diagnose`, `nativebuild_run_task`, `nativebuild_test`, `nativebuild_verify` and `nativebuild_build`. These return a review only until [an approval window](#approve-what-your-agent-runs) is open. A digest alone cannot authorize a run. A host with its own reviewer can set `NATIVEBUILD_MCP_REVIEW_SOCKET` to a private socket instead, as [the example host](tools/review_mcp.py) does. Review the inputs, writes and commands before allowing a request. Even a disposable copy runs project code with your permissions.
 
 Use a distinct `request_key` for each intended run. Retry the same request with the same key on the same connection. Use `nativebuild_request` to poll or cancel its handle. After a disconnect, check history before retrying. Keys and handles expire with the connection.
 
@@ -210,7 +227,7 @@ Use `claude-code`, `codex`, `cursor` or `opencode`. `upgrade` replaces the insta
 
 `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are honored. Restart the client after a change. Remove remembered tool approvals for this server before uninstalling from Codex.
 
-**An installation cannot run checks by itself.** It grants no trust and adds no approval channel, so every run and change stays `review_only`. For interactive approval, use `tools/review_mcp.py` as described above.
+**An installation cannot run checks by itself.** Every run and change stays `review_only` until you open [`nativebuild approve`](#approve-what-your-agent-runs) and allow it. Any program that runs as you could imitate that window. It stops an agent that only has these tools, not one with full access to your shell.
 
 For short CLI calls on **macOS 15 or newer**, you can build a separate release that defers initialization of the background index frameworks until the code needs them. Use Apple's linker with `-delay_framework` support. Pass the version to the final linker only so build-time plugins keep their host settings. The normal Cargo build keeps its original deployment target.
 

@@ -157,6 +157,9 @@ def local_reason(key, shape):
             "arity": {"min": 1, "max": 1}, "id": "root", "long": "--root",
             "repeatable": True, "value_names": ["PATH"]}:
         return "Only the host configures the startup allowlist."
+    if key == "approve" and (shape.get("category"), shape.get("effects"), shape.get("task_families")) == (
+            "local_admin", ["read_stdin", "read_state", "write_state"], []):
+        return "Only a person at a terminal answers requests. No tool can approve itself."
     path, _, suffix = key.partition("::")
     if not suffix and (path in ("nativebuild", "agent") or path.split()[-1] == "help"):
         if shape.get("category") == "local_admin" and shape.get("effects") == ["read_metadata"]:

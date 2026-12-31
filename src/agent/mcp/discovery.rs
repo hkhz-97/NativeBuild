@@ -107,7 +107,6 @@ impl Discovery {
                 server.known_tasks.insert(task.as_str().unwrap().to_owned());
             }
         }
-        server.summary["execution"] = json!(super::super::approval::socket(&server).is_some());
         Ok(server)
     }
 
@@ -355,7 +354,9 @@ impl Discovery {
     pub(in crate::agent) fn call(&self, name: &str, args: &Value) -> Reply<Value> {
         self.current()?;
         if name == "nativebuild_discover" {
-            return Ok(self.summary.clone());
+            let mut summary = self.summary.clone();
+            summary["execution"] = json!(super::super::approval::socket(self).is_some());
+            return Ok(summary);
         }
         let project = args["project"].as_str();
         let root = self.root(project)?;

@@ -197,6 +197,9 @@ pub(super) fn describe(path: &str) -> Option<Value> {
             Entry::new("local_admin", &["read_state", "write_state", "read_client_profile", "write_client_profile", "read_tool_identity"])
                 .rule("Without --approve this is a dry run. The digest covers every file and configuration entry.")
                 .rule("Grants no project trust, approval channel or permission to run code."),
+        "approve" => Entry::new("local_admin", &["read_stdin", "read_state", "write_state"])
+            .rule("Needs a person at a terminal. Each answer allows or refuses one request.")
+            .rule("Agents must never start or answer it."),
         "capabilities" => Entry::new("local_admin", &["read_metadata"])
             .rule("--json is required. Installed features do not establish project eligibility or approval."),
         "compose" | "scheduler" | "container" | "container volume" =>

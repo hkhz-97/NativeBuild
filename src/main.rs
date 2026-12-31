@@ -1,5 +1,6 @@
 mod agent {
     mod approval;
+    pub mod approve;
     pub mod catalog;
     mod compose;
     mod image;
@@ -279,6 +280,8 @@ enum Action {
         #[arg(long, value_name = "PATH")]
         root: Vec<PathBuf>,
     },
+    /// Allow or refuse requests from your coding clients in this terminal
+    Approve,
     /// Install the skills and MCP entry for a coding client
     #[command(subcommand)]
     Agent(agent::install::Action),
@@ -650,6 +653,7 @@ fn run(command: Action) -> R<u8> {
     let shortcut = command.shortcut()?;
     let output = match command {
         Action::Mcp { root } => return agent::mcp::run(root),
+        Action::Approve => return agent::approve::run(),
         Action::Agent(command) => return command.execute(),
         Action::Capabilities { .. } => return agent::catalog::print(),
         Action::Compose(command) => return command.execute(),

@@ -1,5 +1,7 @@
 //! A project task needs a separate decision on a private host socket.
-//! No tool argument, environment default or CLI digest can authorize it.
+//! No tool argument or CLI digest can authorize it. A person answers in the
+//! `nativebuild approve` window, or the launching host supplies its own socket.
+use super::approve;
 use super::image;
 use super::mcp::discovery::{relative, Discovery};
 use super::runs::Child;
@@ -382,10 +384,19 @@ impl Plan {
     }
 }
 
-// The socket is supplied only by the launching host. A missing or invalid
-// peer leaves all plans in review-only mode.
+// A missing or invalid peer leaves all plans in review-only mode. An open
+// approval window counts from the next request, without a client restart.
 pub(super) fn socket(server: &Discovery) -> Option<PathBuf> {
-    let path = PathBuf::from(std::env::var_os("NATIVEBUILD_MCP_REVIEW_SOCKET")?);
+    let Some(path) = std::env::var_os("NATIVEBUILD_MCP_REVIEW_SOCKET") else {
+        let dir = approve::path().ok()?.parent()?.canonicalize().ok()?;
+        let path = private(server, dir.join("socket"))?;
+        // A closed window can leave its socket behind.
+        return UnixStream::connect(&path).is_ok().then_some(path);
+    };
+    private(server, path.into())
+}
+
+fn private(server: &Discovery, path: PathBuf) -> Option<PathBuf> {
     if !path.is_absolute()
         || path.canonicalize().ok()?.as_os_str() != path.as_os_str()
         || server.inside_checkout(&path)

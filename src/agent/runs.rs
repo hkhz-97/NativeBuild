@@ -532,7 +532,7 @@ impl Runs {
             job.set(
                 "review_only",
                 true,
-                json!({"message":"No private host approval channel. Execution blocked."}),
+                json!({"message":"Nothing ran. No approval window is open. Ask the user to run nativebuild approve in their own terminal, then submit a new request."}),
             );
             None
         } else {

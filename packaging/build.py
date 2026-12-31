@@ -99,7 +99,10 @@ def main():
     if args.app:
         app = target / APP
         subprocess.run([ROOT / "desktop/bundle.sh", binary, app], check=True, stdout=subprocess.DEVNULL)
-    print(json.dumps(assemble(binary, output, args.identity, app), indent=2))
+    result = assemble(binary, output, args.identity, app)
+    # The one-line installer checks this file.
+    Path(f"{output}.sha256").write_text(f"{result['sha256']}  {output.name}\n")
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

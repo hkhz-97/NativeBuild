@@ -204,7 +204,7 @@ fn plan(client: Client, action: &str, roots: Option<&[PathBuf]>) -> R<Plan> {
         } else {
             ["write this directory", "add one configuration entry if the client needs it"]
         },
-        "grants":"No project trust and no permission to run code. Tools stay review-only until the host adds an approval channel."});
+        "grants":"No project trust and no permission to run code. Tools stay review-only until you open nativebuild approve and allow a request."});
     if let Some(next) = &next {
         review["binary"] = json!(next.binary);
         review["catalog"] = json!(next.fingerprint);
