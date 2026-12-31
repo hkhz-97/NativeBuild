@@ -6,7 +6,25 @@ Coding agents run the same checks all day, often several at once on one Mac. Nat
 
 Agents connect over MCP. They can inspect, build, test and manage services, but you approve every run and every change. NativeBuild is an experimental Rust CLI for macOS on Apple silicon.
 
-[Compare with Docker](#benchmarks) · [Try it](#try-it) · [Connect your agent](#install-for-a-coding-client) · [Run a Linux image](#run-a-verified-image-on-apple-silicon) · [Start a Compose stack](#start-and-stop-a-local-stack)
+[Install](#install) · [Compare with Docker](#benchmarks) · [Try it](#try-it) · [Connect your agent](#install-for-a-coding-client) · [Run a Linux image](#run-a-verified-image-on-apple-silicon) · [Start a Compose stack](#start-and-stop-a-local-stack)
+
+## Install
+
+Open a terminal in your project and run:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hkhz-97/NativeBuild/main/install.sh | bash
+```
+
+The [script](install.sh) builds NativeBuild from this repository and puts it in `~/.local/bin`. It then looks for Claude Code, Codex, Cursor and OpenCode, and gives each one it finds the skills and the MCP server. Claude Code and Cursor get both as a plugin. Restart those clients afterward.
+
+You need an Apple silicon Mac, Apple's command line tools and [Rust](https://rustup.rs). The script does not use `sudo`.
+
+- **Projects.** Clients can only use projects that you add. The script adds the Git checkout you run it in. Run it again in another project to add that one too, or pass `--project DIR`.
+- **Permissions.** Clients can inspect a project. They cannot run code until you [set up approvals](#install-for-a-coding-client).
+- **Update.** Run the same command again.
+- **Command only.** End the command with `bash -s -- --no-agents`.
+- **Remove.** End the command with `bash -s -- --uninstall`. This keeps your project history in `~/.nativebuild`.
 
 ## Benchmarks
 
@@ -173,7 +191,7 @@ Use a distinct `request_key` for each intended run. Retry the same request with 
 
 ### Install for a coding client
 
-`nativebuild agent install` adds the skills and a local MCP entry to Claude Code, Codex, Cursor or OpenCode. First move the release binary outside every checkout you plan to authorize. The first command is a dry run that prints each file and an approval digest. The second applies exactly that change.
+The [install script](#install) does this for every client it finds. To do it yourself, `nativebuild agent install` adds the skills and a local MCP entry to Claude Code, Codex, Cursor or OpenCode. First move the release binary outside every checkout you plan to authorize. The first command is a dry run that prints each file and an approval digest. The second applies exactly that change.
 
 ```sh
 nativebuild agent install codex --root /canonical/checkout

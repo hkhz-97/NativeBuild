@@ -1,5 +1,7 @@
 # Install a pilot package
 
+Most people can use the [one-line install](https://github.com/hkhz-97/NativeBuild#install) instead.
+
 The package contains the CLI for Apple silicon Macs and can include the desktop preview. It installs for one user without root access. A package signed ad hoc is for local testing only.
 
 ## Install
