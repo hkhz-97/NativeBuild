@@ -447,10 +447,12 @@ Include three extra prompts in `tests/agent/prompts.json` to check boundaries be
 | Skills found and server connected | Passed | Passed | Passed | Not tried |
 | Skill named in the prompt | 41/42 | 34/42 | Not tried | Not tried |
 | Automatic selection | 42/42 | 35/42 | Not tried | Not tried |
-| Approval inside the client | Not tried | Not tried | Not tried | Not tried |
+| Allow and refuse a request | Reported | Reported | Not tried | Not tried |
 | Cancellation inside the client | Not tried | Not tried | Not tried | Not tried |
 
-The installer adds no approval channel, so runs and changes stay `review_only` in every client. Approval and cancellation passed with the bundled test client and its [review host](../tools/review_mcp.py). In the Codex trials the skills came from the checkout instead of the installed profile.
+**Reported** means that the operator allowed and refused requests in Claude Code and Codex on another Mac on 31 December 2026, with the latest version. No logs were kept, and the exact revision and setup were not recorded. Cancellation was not part of that session.
+
+The installer adds no approval channel, so runs and changes stay `review_only` in every client. Approval and cancellation passed with the bundled test client and its [review host](../tools/review_mcp.py). In one scripted try per client on 31 December 2026, a request from Claude Code and from Codex also reached that host in a separate terminal. The script refused both. Codex reported the refusal, and Claude Code ended while the request was still waiting. In the Codex trials the skills came from the checkout instead of the installed profile.
 
 ## H6 · Prove coverage and recovery
 
